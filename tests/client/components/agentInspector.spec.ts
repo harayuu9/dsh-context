@@ -1,13 +1,20 @@
 import { createElement as h } from 'react'
 import assert from 'node:assert/strict'
-import { describe, test } from 'vitest'
+import { describe, test, afterEach, vi } from 'vitest'
 import { AgentInspector, type AgentInspectorProps } from '../../../src/client/components/agentInspector'
-import type { AgentNode } from '../../../src/client/agentTree'
-import type { FleetTeam } from '../../../src/client/fleetTeam'
-import type { CommsRow } from '../../../src/client/fleetDetail'
-import type { FleetDetail } from '../../../src/shared/types'
+import { type AgentNode } from '../../../src/client/agentTree'
+import { type FleetTeam } from '../../../src/client/fleetTeam'
+import { type CommsRow } from '../../../src/client/fleetDetail'
+import { type FleetDetail } from '../../../src/shared/types'
 import { DICT_EN } from '../../../src/client/i18n'
-import { click, makeKit, mount, query, queryAll, text } from '../helpers/kit'
+import { assertElementCount, assertElementExists, assertElementMissing, assertTextIncludesAll, click, makeKit, mount, query, queryAll, text, keydown, flush, assertElementText, assertElementHasClasses, assertElementAttribute } from '../helpers/kit'
+import { makeUpgradeGate } from '../../../src/client/components/upgradeGate'
+import { disposeRetention } from '../../../src/client/retention'
+import { type makePluginInfo as makePluginInfoFn } from '../../../src/client/components/pluginInfo'
+import { TestClientCtx, asClientCtx } from '../helpers/harness'
+import { stubVersion } from './versionHarness'
+
+describe('agentInspector', () => {
 
 const kit = makeKit()
 
@@ -22,12 +29,7 @@ function nodeOf(id: string, over: Partial<AgentNode> = {}): AgentNode {
     completed: false,
     subagent: true,
     updatedAt: 0,
-    head: {
-      tokens: 500,
-      window: 1000,
-      pct: 50,
-      parts: [{ key: 'user', color: '#22c55e', value: 500 }],
-    },
+    head: { tokens: 500, window: 1000, pct: 50, parts: [{ key: 'user', color: '#22c55e', value: 500 }] },
     requests: 5,
     billed: 150,
     costUsage: null,
@@ -75,15 +77,7 @@ describe('AgentInspector — identity and figures', () => {
   test('the stats core renders badges, figures, and composition shares', async () => {
     const m = await mount(h(AgentInspector, propsOf({ node: nodeOf('w1', { running: true }) })))
     const el = query(m.container, '.lc-inspector')
-    assert.ok(text(el).includes('w1'))
-    assert.ok(text(el).includes('continuable'))
-    assert.ok(text(el).includes('running'))
-    assert.ok(text(el).includes('500 / 1.0k · 50%'))
-    assert.ok(text(el).includes('5 steps'))
-    assert.ok(text(el).includes('150 billed'))
-    assert.ok(text(el).includes('42s'))
-    assert.ok(text(el).includes('User Messages'))
-    assert.ok(text(el).includes('≈500 (100%)'))
+    assertTextIncludesAll(text(el), ['w1', 'continuable', 'running', '500 / 1.0k · 50%', '5 steps', '150 billed', '42s', 'User Messages', '≈500 (100%)'], 'the stats core paints identity, running state, figures, and composition shares')
     await m.unmount()
   })
 
@@ -92,10 +86,10 @@ describe('AgentInspector — identity and figures', () => {
       node: nodeOf('bare', { head: null, requests: 0, billed: null, durationMs: null, identity: null, isCurrent: true }),
     })))
     const el = query(m.container, '.lc-inspector')
-    assert.equal(query(el, '.lc-agents-inspector-stats').textContent, '—')
-    assert.equal(queryAll(el, '.lc-agents-part').length, 0)
+    assertElementText(el, '.lc-agents-inspector-stats', '—')
+    assertElementCount(el, '.lc-agents-part', 0)
     assert.ok(text(el).includes('current'))
-    assert.equal(queryAll(el, '.lc-inspector-open').length, 0)
+    assertElementCount(el, '.lc-inspector-open', 0)
     await m.unmount()
   })
 
@@ -111,7 +105,7 @@ describe('AgentInspector — identity and figures', () => {
     await click(query(m.container, `.lc-inspector-btn:not(.lc-inspector-open)`))
     assert.deepEqual(opened, ['w1'])
     assert.deepEqual(pins, [null])
-    assert.ok(query(m.container, '.lc-inspector')!.hasAttribute('data-pinned'))
+    assert.ok(query(m.container, '.lc-inspector').hasAttribute('data-pinned'))
     await m.unmount()
   })
 })
@@ -126,10 +120,7 @@ describe('AgentInspector — team membership', () => {
       onFocusTask: id => { focused.push(id) },
     })))
     const el = query(m.container, '.lc-inspector')
-    assert.ok(text(el).includes(DICT_EN['fleet.membership']))
-    assert.ok(text(el).includes('worker-bee'))
-    assert.ok(text(el).includes('teammate'))
-    assert.ok(text(el).includes('维度2：代码质量'))
+    assertTextIncludesAll(text(el), [DICT_EN['fleet.membership'], 'worker-bee', DICT_EN['fleet.role.teammate'], '维度2：代码质量'], 'the membership section names the role, the roster description, and its duties')
     const tasks = queryAll(el, '.lc-inspector-task')
     assert.equal(tasks.length, 4)
     assert.ok(text(tasks[0]).includes('completed'))
@@ -139,12 +130,27 @@ describe('AgentInspector — team membership', () => {
     await m.unmount()
   })
 
+  test('a modern ownerId team without a roster still lists the agent’s tasks', async () => {
+    const focused = new Array<string | null>()
+    const team: FleetTeam = {
+      members: [],
+      tasks: [{ id: 'task-7', subject: 'modern task', description: '', status: 'in_progress', ownerId: 'w1', blockedBy: [], writeScopes: [], ready: false, warnings: [] }],
+    }
+    const m = await mount(h(AgentInspector, propsOf({ node: nodeOf('w1'), team, onFocusTask: id => { focused.push(id) } })))
+    const tasks = queryAll(query(m.container, '.lc-inspector'), '.lc-inspector-task')
+    assert.equal(tasks.length, 1)
+    assert.ok(text(tasks[0]).includes('modern task'))
+    await click(query(tasks[0], '.lc-inspector-task-link'))
+    assert.deepEqual([...focused], ['task-7'])
+    await m.unmount()
+  })
+
   test('the lead row, a failed member with its error, and a provisioning member', async () => {
     for (const [id, marker] of [['root', 'lead'], ['w2', 'provider blew up'], ['w3', 'provisioning']] as const) {
       const m = await mount(h(AgentInspector, propsOf({ node: nodeOf(id), team: TEAM })))
       const el = query(m.container, '.lc-inspector')
       assert.ok(text(el).includes(marker), `${id} shows ${marker}`)
-      assert.equal(queryAll(el, '.lc-inspector-task').length, 0)
+      assertElementCount(el, '.lc-inspector-task', 0)
       await m.unmount()
     }
   })
@@ -158,44 +164,34 @@ describe('AgentInspector — the fleet-detail sections', () => {
     truncated: false,
   }
 
-  test('descriptor and prompt render off the landed detail; the node model joins the config', async () => {
+  test('descriptor and prompt render off the landed detail; the config line dedupes the model; the reply carries its clock', async () => {
     const m = await mount(h(AgentInspector, propsOf({
       node: nodeOf('w1', { model: 'deepseek-flash', reasoningEffort: 'max' }),
       detail: { detail: DETAIL },
     })))
     const el = query(m.container, '.lc-inspector')
-    // The node's own model (with its effort) leads; the descriptor's distinct model follows, deduped.
-    assert.ok(text(el).includes('deepseek-flash (max) · fork · deepseek-v4 · careful reviewer'))
-    assert.ok(text(el).includes('Review the diff carefully.'))
-    // jsdom reports no clamping: the expand toggle stays hidden.
-    assert.equal(queryAll(el, '.lc-inspector-btn').length, 1, 'only the open button')
+    assertTextIncludesAll(text(el), ['deepseek-flash (max) · fork · deepseek-v4 · careful reviewer', 'Review the diff carefully.'], 'the landed detail paints its config line and prompt')
+    assertElementCount(el, '.lc-inspector-btn', 1, 'only the open button')
     await m.unmount()
-  })
 
-  test('the config line dedupes the descriptor model against the node model and skips absent fields', async () => {
-    const m = await mount(h(AgentInspector, propsOf({
+    const deduped = await mount(h(AgentInspector, propsOf({
       node: nodeOf('w1', { model: 'deepseek-v4' }),
       detail: { detail: { descriptor: { mode: 'continuable', label: 'w', agentModel: 'deepseek-v4' }, messages: [], truncated: false } },
     })))
-    const el = query(m.container, '.lc-inspector')
-    assert.ok(text(el).includes(DICT_EN['fleet.config']))
-    // One model mention only — the descriptor's identical model dedupes, no provider listed.
-    assert.equal(text(el).match(/deepseek-v4/g)?.length, 1)
-    await m.unmount()
-  })
+    const dedupedEl = query(deduped.container, '.lc-inspector')
+    assert.ok(text(dedupedEl).includes(DICT_EN['fleet.config']))
+    assert.equal(text(dedupedEl).match(/deepseek-v4/g)?.length, 1)
+    await deduped.unmount()
 
-  test('the latest reply renders with its clock', async () => {
-    const m = await mount(h(AgentInspector, propsOf({
+    const reply = await mount(h(AgentInspector, propsOf({
       detail: { detail: { lastReply: { time: 1_700_000_000_000, text: '报告完毕' }, messages: [], truncated: false } },
     })))
-    const el = query(m.container, '.lc-inspector')
-    assert.ok(text(el).includes(DICT_EN['fleet.members.reply']))
-    assert.ok(text(el).includes('报告完毕'))
-    await m.unmount()
+    const replyEl = query(reply.container, '.lc-inspector')
+    assertTextIncludesAll(text(replyEl), [DICT_EN['fleet.members.reply'], '报告完毕'], 'the reply carries its label and text')
+    await reply.unmount()
   })
 
   test('a clamped prompt expands and collapses', async () => {
-    // Fake layout: the prompt box measures taller than its clamp.
     const realScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
     const realClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
     Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get() { return 100 } })
@@ -206,9 +202,9 @@ describe('AgentInspector — the fleet-detail sections', () => {
       const buttons = queryAll(el, '.lc-inspector-btn').filter(b => text(b) === DICT_EN['fleet.expand'])
       assert.equal(buttons.length, 1)
       await click(buttons[0])
-      assert.ok(query(el, '.lc-inspector-prompt')!.className.includes('lc-inspector-prompt-open'))
+      assertElementHasClasses(el, '.lc-inspector-prompt', ['lc-inspector-prompt-open'])
       await click(queryAll(el, '.lc-inspector-btn').filter(b => text(b) === DICT_EN['fleet.collapse'])[0])
-      assert.ok(!query(el, '.lc-inspector-prompt')!.className.includes('lc-inspector-prompt-open'))
+      assert.ok(!query(el, '.lc-inspector-prompt').className.includes('lc-inspector-prompt-open'))
       await m.unmount()
     } finally {
       if (realScroll !== undefined) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', realScroll)
@@ -218,22 +214,20 @@ describe('AgentInspector — the fleet-detail sections', () => {
 
   test('an in-flight read notes itself; a detail without descriptor hides the section', async () => {
     const m = await mount(h(AgentInspector, propsOf({ detail: undefined })))
-    assert.ok(text(m.container).includes(DICT_EN['fleet.detailLoading']))
+    assertElementExists(m.container, '.lc-inspector-loading .lc-skel-rows', 'the panel reserves its rows while reading')
     await m.unmount()
     const m2 = await mount(h(AgentInspector, propsOf({ detail: { detail: { messages: [], truncated: false } } })))
-    assert.ok(!text(m2.container).includes(DICT_EN['fleet.config']))
-    assert.ok(!text(m2.container).includes(DICT_EN['fleet.prompt']))
+    assert.deepEqual([DICT_EN['fleet.config'], DICT_EN['fleet.prompt']].filter(token => text(m2.container).includes(token)), [], 'a descriptor-less detail hides the config and the prompt')
     await m2.unmount()
   })
 })
 
 describe('AgentInspector — comms', () => {
   const COMMS: CommsRow[] = [
-    { key: 'w1:9', to: 'w1', time: 100, kind: 'relay', from: 'root', text: 'how far along?' },
-    { key: 'root:4', to: 'root', time: 90, kind: 'settled', from: 'w1', text: 'w1 finished' },
-    { key: 'w1:3', to: 'w1', time: 80, kind: 'mailbox', fromName: 'lead', text: 'old school' },
-    // Neither an id nor a name: the arrow alone introduces the recipient.
-    { key: 'w1:2', to: 'w1', time: 70, kind: 'relay', text: 'anonymous relay' },
+    { key: 'w1:9', to: 'w1', seq: 9, time: 100, kind: 'relay', from: 'root', text: 'how far along?' },
+    { key: 'root:4', to: 'root', seq: 4, time: 90, kind: 'settled', from: 'w1', text: 'w1 finished' },
+    { key: 'w1:3', to: 'w1', seq: 3, time: 80, kind: 'mailbox', fromName: 'lead', text: 'old school' },
+    { key: 'w1:2', to: 'w1', seq: 2, time: 70, kind: 'relay', text: 'anonymous relay' },
   ]
 
   test('rows render with peer links; clicking a peer pins it', async () => {
@@ -248,9 +242,7 @@ describe('AgentInspector — comms', () => {
     const rows = queryAll(el, '.lc-inspector-comm')
     assert.equal(rows.length, 4)
     assert.ok(text(rows[0]).includes('Main Agent'))
-    // The self side (this inspector's agent) renders as plain text, its peer as a button.
-    assert.ok(text(rows[1]).includes('worker-bee'))
-    assert.ok(text(rows[1]).includes('Main Agent'))
+    assertTextIncludesAll(text(rows[1]), ['worker-bee', 'Main Agent'], 'the settled row names both peers')
     assert.ok(text(rows[2]).includes('lead'))
     assert.ok(text(rows[3]).includes('worker-bee'))
     await click(query(rows[0], 'button.lc-inspector-comm-peer'))
@@ -261,23 +253,220 @@ describe('AgentInspector — comms', () => {
 
   test('settled notices render the localized variant with the raw text on the tooltip', async () => {
     const settled: CommsRow[] = [
-      { key: 'root:4', to: 'root', time: 90, kind: 'settled', from: 'w1', text: 'Background subagent w1 finished and will do no further work unless you send it more.' },
+      { key: 'root:4', to: 'root', seq: 4, time: 90, kind: 'settled', from: 'w1', text: 'Background subagent w1 finished and will do no further work unless you send it more.' },
     ]
     const m = await mount(h(AgentInspector, propsOf({ comms: settled, labelOf: id => ({ root: 'Main Agent', w1: 'worker-bee' })[id] ?? id })))
     const el = query(m.container, '.lc-inspector')
-    assert.ok(text(el).includes(DICT_EN['fleet.settled.finished']))
+    assertTextIncludesAll(text(el), [DICT_EN['fleet.settled.finished'], 'worker-bee', 'Main Agent'], 'the settled notice names the localized variant and both peers')
     assert.ok(!text(el).includes('Background subagent'), 'the raw boilerplate stays on the tooltip only')
-    assert.ok(text(el).includes('worker-bee'))
-    assert.ok(text(el).includes('Main Agent'))
     await m.unmount()
   })
 
   test('more than six rows clamp to six', async () => {
     const many: CommsRow[] = Array.from({ length: 8 }, (_, i) => ({
-      key: `w1:${i}`, to: 'w1', time: i, kind: 'relay' as const, from: 'root', text: `m${i}`,
+      key: `w1:${i}`, to: 'w1', seq: i, time: i, kind: 'relay' as const, from: 'root', text: `m${i}`,
     }))
     const m = await mount(h(AgentInspector, propsOf({ comms: many })))
-    assert.equal(queryAll(m.container, '.lc-inspector-comm').length, 6)
+    assertElementCount(m.container, '.lc-inspector-comm', 6)
     await m.unmount()
   })
+})
+})
+
+describe('upgradeGate', () => {
+
+const kit = makeKit()
+const Gate = makeUpgradeGate(kit)
+
+function render(sessionId: string | undefined, extra: { current?: string; minimum?: string } = {}) {
+  return mount(h(Gate, { sessionId, current: extra.current ?? '0.1.1-rc.2', minimum: extra.minimum ?? '0.2.0-rc.2' }))
+}
+
+describe('UpgradeGate', () => {
+  test('renders both versions and the upgrade prompt', async () => {
+    const en = await render('s-en')
+    try {
+      assert.match(text(en.container), /Update DeepSeek Harness/)
+      assert.match(text(en.container), /dsh-context supports DeepSeek Harness v0\.2\.0-rc\.2 or newer\./)
+      assert.match(text(en.container), /v0\.1\.1-rc\.2/)
+      assert.match(text(en.container), /Current/)
+      assert.match(text(en.container), /Minimum required/)
+    } finally {
+      await en.unmount()
+    }
+    const zh = await mount(h(makeUpgradeGate(makeKit('zh')), { sessionId: 's-zh', current: '0.1.1-rc.2', minimum: '0.2.0-rc.2' }))
+    assert.ok(text(zh.container).includes('请更新 DeepSeek Harness 版本'))
+    await zh.unmount()
+  })
+
+  test('OK dismisses and the dismissal survives a remount; ×, a backdrop click, and Escape dismiss; a card click and other keys do not', async () => {
+    const first = await render('s-ok')
+    await click(query(first.container, '.lc-gate-ok'))
+    assertElementMissing(first.container, '.lc-modal-backdrop')
+    await first.unmount()
+    const second = await render('s-ok')
+    assertElementMissing(second.container, '.lc-modal-backdrop', 'the ledger keeps it closed')
+    await second.unmount()
+
+    const x = await render('s-x')
+    await click(query(x.container, '.lc-modal-close'))
+    assertElementMissing(x.container, '.lc-modal-backdrop')
+    await x.unmount()
+
+    const backdrop = await render('s-backdrop')
+    await click(query(backdrop.container, '.lc-gate-card'))
+    assert.ok(backdrop.container.querySelector('.lc-modal-backdrop') !== null, 'card clicks stay inside')
+    await click(query(backdrop.container, '.lc-modal-backdrop'))
+    assertElementMissing(backdrop.container, '.lc-modal-backdrop')
+    await backdrop.unmount()
+
+    const esc = await render('s-esc')
+    await keydown('Enter')
+    assert.ok(esc.container.querySelector('.lc-modal-backdrop') !== null)
+    await keydown('Escape')
+    assertElementMissing(esc.container, '.lc-modal-backdrop')
+    await keydown('Escape')
+    assertElementMissing(esc.container, '.lc-modal-backdrop')
+    await esc.unmount()
+  })
+
+  test('an in-place session switch re-evaluates the ledger', async () => {
+    const m = await render('s-switch-a')
+    await click(query(m.container, '.lc-gate-ok'))
+    assertElementMissing(m.container, '.lc-modal-backdrop')
+    await m.update(h(Gate, { sessionId: 's-switch-b', current: '0.1.0', minimum: '0.2.0-rc.2' }))
+    assert.ok(m.container.querySelector('.lc-modal-backdrop') !== null)
+    await m.update(h(Gate, { sessionId: 's-switch-a', current: '0.1.0', minimum: '0.2.0-rc.2' }))
+    assertElementMissing(m.container, '.lc-modal-backdrop')
+    await m.unmount()
+  })
+
+  test('a missing sessionId still renders and dismisses', async () => {
+    const m = await render(undefined)
+    assert.ok(m.container.querySelector('.lc-modal-backdrop') !== null)
+    await click(query(m.container, '.lc-gate-ok'))
+    assertElementMissing(m.container, '.lc-modal-backdrop')
+    await m.unmount()
+  })
+})
+
+describe('UpgradeGate retention', () => {
+  test('the dismissed ledger is bounded and dispose forgets dismissals', async () => {
+    const gate = makeUpgradeGate(makeKit())
+    for (let i = 0; i < 65; i++) {
+      const m = await mount(h(gate, { sessionId: `gate-cap-${i}`, current: '0.1.0', minimum: '0.2.0-rc.2' }))
+      await click(query(m.container, '.lc-gate-ok'))
+      await m.unmount()
+    }
+    const evicted = await mount(h(gate, { sessionId: 'gate-cap-0', current: '0.1.0', minimum: '0.2.0-rc.2' }))
+    assert.ok(evicted.container.querySelector('.lc-modal-backdrop') !== null, 'the oldest dismissal fell out of the ledger')
+    await evicted.unmount()
+
+    const kept = await mount(h(gate, { sessionId: 'gate-cap-64', current: '0.1.0', minimum: '0.2.0-rc.2' }))
+    assertElementMissing(kept.container, '.lc-modal-backdrop', 'the newest dismissal survives')
+    await kept.unmount()
+
+    disposeRetention()
+    const forgotten = await mount(h(gate, { sessionId: 'gate-cap-64', current: '0.1.0', minimum: '0.2.0-rc.2' }))
+    assert.ok(forgotten.container.querySelector('.lc-modal-backdrop') !== null, 'dispose forgets dismissals')
+    await forgotten.unmount()
+  })
+})
+})
+
+describe('pluginInfo', () => {
+
+const kit = makeKit()
+
+async function loadPluginInfo(version?: string, ctx = new TestClientCtx()): Promise<ReturnType<typeof makePluginInfoFn>> {
+  vi.resetModules()
+  const globals = globalThis as Record<string, unknown>
+  if (version === undefined) delete globals.__DSH_CTX_VERSION__
+  else globals.__DSH_CTX_VERSION__ = version
+  const { resetVersionSource } = await import('../../../src/client/versionSource')
+  resetVersionSource()
+  const mod = await import('../../../src/client/components/pluginInfo')
+  return mod.makePluginInfo(kit, asClientCtx(ctx))
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  delete (globalThis as Record<string, unknown>).__DSH_CTX_VERSION__
+})
+
+describe('PluginInfo', () => {
+  test('dev build renders the static rows and never checks the version route', async () => {
+    const fetchMock = stubVersion('9.9.9')
+    const opened: string[] = []
+    const ctx = new TestClientCtx({ services: { pluginNavigation: { openBundle: (name: string) => { opened.push(name) } } } })
+    const PluginInfo = await loadPluginInfo(undefined, ctx)
+    const m = await mount(h(PluginInfo, {}))
+    await flush()
+    assert.equal(fetchMock.mock.calls.length, 0)
+    const rows = queryAll(m.container, '.lc-pi-row')
+    assert.equal(rows.length, 3)
+    assert.deepEqual(rows.map(r => query(r, '.lc-pi-label').textContent), ['Plugin', 'GitHub', 'Plugin Settings'])
+    for (const row of rows) assertElementCount(row, '.lc-pi-label .lc-pi-labelicon', 1)
+    assertElementText(rows[0], '.lc-pi-value', 'dsh-context (v0.0.0-dev)')
+    assert.equal(rows[0].getAttribute('href'), 'https://github.com/bowenliang123/dsh-context')
+    assert.equal(rows[0].getAttribute('target'), '_blank')
+    assert.equal(rows[0].getAttribute('rel'), 'noreferrer')
+    assertElementText(rows[1], '.lc-pi-value', 'bowenliang123/dsh-context')
+    assert.equal(rows[2].getAttribute('href'), null)
+    const hint = query(m.container, '.lc-pi-hint')
+    assert.equal(hint.getAttribute('href'), 'https://github.com/bowenliang123/dsh-context')
+    assert.equal(hint.getAttribute('target'), '_blank')
+    assert.equal(hint.getAttribute('rel'), 'noreferrer')
+    assertElementCount(m.container, '.lc-pi-update', 0)
+    rows[0].click()
+    assert.deepEqual(opened, [], 'the name row stays a GitHub link while the build is current')
+    rows[2].click()
+    assert.deepEqual(opened, ['dsh-context'], 'the settings row jumps through the Plugins panel navigator')
+    await m.unmount()
+  })
+
+  test('release build with a newer version appends the update chip', async () => {
+    const fetchMock = stubVersion('1.1.0')
+    const PluginInfo = await loadPluginInfo('1.0.0')
+    const m = await mount(h(PluginInfo, {}))
+    await flush()
+    assert.equal(fetchMock.mock.calls.length, 1)
+    assert.equal(String(fetchMock.mock.calls[0]?.[0]), 'api/dsh-context/version')
+    assert.deepEqual(JSON.parse((fetchMock.mock.calls[0]?.[1] as { body: string }).body), {})
+    assert.ok(text(m.container).includes('dsh-context (v1.0.0)'))
+    assertElementText(m.container, '.lc-pi-update', '↑ v1.1.0')
+    await m.unmount()
+  })
+
+  test('release build with a newer version jumps the name row to the Plugins page', async () => {
+    stubVersion('1.1.0')
+    const opened: string[] = []
+    const ctx = new TestClientCtx({ services: { pluginNavigation: { openBundle: (name: string) => { opened.push(name) } } } })
+    const PluginInfo = await loadPluginInfo('1.0.0', ctx)
+    const m = await mount(h(PluginInfo, {}))
+    await flush()
+    const rows = queryAll(m.container, '.lc-pi-row')
+    let prevented: boolean | null = null
+    m.container.addEventListener('click', (event) => { prevented = (event as MouseEvent).defaultPrevented })
+    rows[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    assert.deepEqual(opened, ['dsh-context'], 'the name row jumps through the Plugins panel navigator')
+    assert.equal(prevented, true, 'the GitHub repo link stays unpainted')
+    assert.equal(rows[0].getAttribute('href'), 'https://github.com/bowenliang123/dsh-context')
+    assertElementAttribute(rows[0], '.lc-pi-value', 'title', 'Update v1.1.0 is available — click to update on the Plugins page')
+    await m.unmount()
+  })
+
+  test('release build with a newer version keeps the repo link where the navigator is absent', async () => {
+    stubVersion('1.1.0')
+    const PluginInfo = await loadPluginInfo('1.0.0')
+    const m = await mount(h(PluginInfo, {}))
+    await flush()
+    const rows = queryAll(m.container, '.lc-pi-row')
+    let prevented: boolean | null = null
+    m.container.addEventListener('click', (event) => { prevented = (event as MouseEvent).defaultPrevented })
+    rows[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    assert.equal(prevented, false, 'the GitHub repo link keeps its default action')
+    await m.unmount()
+  })
+})
 })

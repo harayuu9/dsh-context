@@ -1,39 +1,39 @@
-import { act, createElement as h } from 'react'
+import { act, createElement as h, Profiler } from 'react'
 import assert from 'node:assert/strict'
-import { describe, test } from 'vitest'
-import type { UseChatLike } from '../../../src/client/services'
+import { describe, test, vi } from 'vitest'
 import { DICT_EN } from '../../../src/client/i18n'
 import { TestClientCtx } from '../helpers/harness'
-import { click, flush, hover, mount, query, queryAll, text, unhover } from '../helpers/kit'
+import { assertElementCount, assertElementExists, assertElementMissing, assertElementText, assertElementTexts, click, flush, hover, mount, query, queryAll, settle, text, textOfElement, unhover, assertElementHasClasses, assertElementAttribute } from '../helpers/kit'
 import { buttonByText, makeView, mountRich, projectionsFor, richTimeline, T0, timeline } from './contextViewHarness'
+import { pickValue } from './browserHarness'
+
+describe('contextView.interactions', () => {
 
 describe('ContextView — interactions', () => {
-  test('renders the rich tab: stats, chart bars, markers, events, nodes, browser', async () => {
-    const m = await mountRich('sv-rich')
-    assert.ok(text(m.container).includes('deepseek · deepseek-v4-flash (high)'))
-    assert.equal(queryAll(m.container, '.lc-bar').length, 3)
-    assert.equal(queryAll(m.container, '.lc-bar-marker').length, 1)
-    assert.equal(queryAll(m.container, '.lc-event').length, 2)
-    assert.ok(text(m.container).includes(DICT_EN['files.title']))
-    assert.ok(text(m.container).includes(DICT_EN['files.sort.count']))
-    assert.ok(text(m.container).includes(DICT_EN['browser.liveNow']))
-    assert.deepEqual(queryAll(m.container, '.lc-turn-label').map(el => text(el)), ['1', '0'])
-    await m.unmount()
-  })
-
   test('the browser column caps at the left cards\' full extent, flush with the column, live', async () => {
-    // jsdom has no layout: stand in rects for the two left cards only, laid out card + 7px gap, then
-    // grow them so the re-measure arm runs.
-    const orig = Element.prototype.getBoundingClientRect
+    const orig = Reflect.get(Element.prototype, 'getBoundingClientRect')
     let cardH = 100
+    let offset = 0
     Element.prototype.getBoundingClientRect = function (this: Element) {
       const box = orig.call(this)
       const parent = this.parentElement
       if (!this.classList.contains('lc-card') || parent === null
         || !parent.classList.contains('lc-col') || parent.classList.contains('lc-col-browser')) return box
-      const top = 100 + [...parent.children].indexOf(this) * (cardH + 7)
-      return { ...box, top, bottom: top + cardH }
-    } as never
+      const top = 100 + offset + [...parent.children].indexOf(this) * (cardH + 7)
+      return {
+        x: box.x, y: box.y, width: box.width, height: box.height,
+        top, right: box.right, bottom: top + cardH, left: box.left,
+        toJSON: () => ({}),
+      }
+    }
+    const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = []
+    vi.stubGlobal('ResizeObserver', class {
+      readonly targets: Element[] = []
+      constructor(readonly callback: ResizeObserverCallback) { observers.push(this) }
+      observe(el: Element): void { this.targets.push(el) }
+      unobserve(): void {}
+      disconnect(): void {}
+    })
     try {
       const View = makeView(new TestClientCtx())
       const el = () => h(View, {
@@ -41,46 +41,59 @@ describe('ContextView — interactions', () => {
         useProjection: projectionsFor(richTimeline(), {
           contextHeaders: { headers: [{ seq: 1, time: T0, system: 'SYS', tools: [{ name: 'bash', tokens: 12, description: 'run' }] }] },
         }),
-        useChat: (sel => sel({ legacy: { nodes: [] } })) as UseChatLike,
+        useChat: (sel => sel({ legacy: { nodes: [] } })),
       })
-      const m = await mount(el())
-      const col = query<HTMLElement>(m.container, '.lc-col-browser')
+      let commits = 0
+      const tree = () => h(Profiler, { id: 'cap', onRender: () => { commits++ } }, el())
+      const m = await mount(tree())
+      const col = query(m.container, '.lc-col-browser')
+      const left = query(m.container, '.lc-cols-main > .lc-col:not(.lc-col-browser)')
       assert.equal(col.style.maxHeight, '207px', 'two 100px cards and their 7px gap')
       assert.equal(col.style.overflowY, '')
-      assert.ok(query(m.container, '.lc-br-scroll') !== null)
+      assertElementExists(m.container, '.lc-br-scroll')
+      const observer = observers.find(o => o.targets.includes(left))
+      assert.ok(observer !== undefined, 'the cap observer watches the left column')
+      await settle(20)
+      const settled = commits
+      offset = 12
+      await act(async () => { observer.callback([], {} as ResizeObserver) })
+      await flush()
+      assert.equal(col.style.maxHeight, '207px', 'a reflow that keeps the span keeps the cap')
+      assert.equal(commits, settled, 'an unchanged cap commits nothing')
       cardH = 150
-      await m.update(el())
-      assert.equal(col.style.maxHeight, '307px', 'the cap follows the grown cards on the next render')
+      await act(async () => { observer.callback([], {} as ResizeObserver) })
+      await flush()
+      assert.equal(col.style.maxHeight, '307px', 'the resize notification syncs the cap')
+      assert.ok(commits > settled, 'a genuine cap change commits')
+      cardH = 200
+      await m.update(tree())
+      assert.equal(col.style.maxHeight, '407px', 'the cap follows the grown cards on a projection update')
       await m.unmount()
     } finally {
       Element.prototype.getBoundingClientRect = orig
+      vi.unstubAllGlobals()
     }
   })
 
-  test('bar hover previews in the browser; hover loss on a granularity switch falls back', async () => {
+  test('bar hover previews in the browser; a turn-less bar highlights nothing; hover loss on a granularity switch falls back', async () => {
     const m = await mountRich('sv-hover')
     const chart = query(m.container, '.lc-chart')
     const bar2 = query(m.container, '.lc-bar[data-seq="2"]')
     await hover(bar2)
     assert.ok(bar2.className.includes('lc-bar-hovered'))
-    assert.ok(query(m.container, '.lc-chart-scroll').className.includes('lc-chart-dim'))
+    assertElementHasClasses(m.container, '.lc-chart-scroll', ['lc-chart-dim'])
 
     await click(buttonByText(m.container, DICT_EN['gran.turn']))
-    assert.equal(queryAll(m.container, '.lc-bar').length, 2)
-    assert.equal(queryAll(m.container, '.lc-bar-hovered').length, 0)
+    assertElementCount(m.container, '.lc-bar', 2)
+    assertElementCount(m.container, '.lc-bar-hovered', 0)
     await unhover(chart)
     await click(buttonByText(m.container, DICT_EN['gran.step']))
-    assert.equal(queryAll(m.container, '.lc-bar').length, 3)
-    await m.unmount()
-  })
+    assertElementCount(m.container, '.lc-bar', 3)
 
-  test('a request without a turn highlights nothing on hover', async () => {
-    const m = await mountRich('sv-noturn')
-    const chart = query(m.container, '.lc-chart')
-    await hover(query(m.container, '.lc-bar[data-seq="6"]'))
-    assert.ok(query(m.container, '.lc-bar[data-seq="6"]').className.includes('lc-bar-hovered'))
+    const bar6 = query(m.container, '.lc-bar[data-seq="6"]')
+    await hover(bar6)
+    assert.ok(bar6.className.includes('lc-bar-hovered'))
     assert.ok(!query(m.container, '.lc-chart-scroll').className.includes('lc-chart-dim'))
-    await unhover(chart)
     await m.unmount()
   })
 
@@ -89,37 +102,35 @@ describe('ContextView — interactions', () => {
     const turns = queryAll(m.container, '.lc-turn')
     assert.equal(turns.length, 2)
     await hover(turns[0])
-    assert.ok(query(m.container, '.lc-chart-scroll').className.includes('lc-chart-dim'))
+    assertElementHasClasses(m.container, '.lc-chart-scroll', ['lc-chart-dim'])
     await unhover(query(m.container, '.lc-turns'))
     assert.ok(!query(m.container, '.lc-chart-scroll').className.includes('lc-chart-dim'))
 
     await click(turns[0])
     assert.ok(buttonByText(m.container, DICT_EN['gran.turn']).className.includes('lc-gran-on'))
-    assert.equal(queryAll(m.container, '.lc-bar').length, 2)
+    assertElementCount(m.container, '.lc-bar', 2)
     await click(buttonByText(m.container, DICT_EN['gran.step']))
     await m.unmount()
   })
 
   test('pinning a bar selects its step in the browser; unpinning returns to live', async () => {
     const m = await mountRich('sv-pin')
-    const pick = query<HTMLSelectElement>(m.container, 'select.lc-br-pick')
-    assert.equal(pick.value, 'live')
+    assert.equal(pickValue(m), 'live')
 
     const bar4 = query(m.container, '.lc-bar[data-seq="4"]')
     await click(bar4)
     assert.ok(bar4.className.includes('lc-bar-selected'))
-    assert.equal(pick.value, '4')
-    assert.ok(query(m.container, '.lc-detail').textContent?.includes('✂') === true)
+    assert.equal(pickValue(m), '4')
+    assert.ok(query(m.container, '.lc-detail').textContent?.includes('✂'))
 
     await click(bar4)
     assert.ok(!bar4.className.includes('lc-bar-selected'))
-    assert.equal(pick.value, 'live')
+    assert.equal(pickValue(m), 'live')
     await m.unmount()
   })
 
   test('brief rows locate their node in the browser (input, mid response, live response)', async () => {
     const m = await mountRich('sv-brief')
-    const pick = query<HTMLSelectElement>(m.container, 'select.lc-br-pick')
 
     await click(query(m.container, '.lc-bar[data-seq="4"]'))
     const briefRows = queryAll(m.container, '.lc-brief-row')
@@ -128,46 +139,42 @@ describe('ContextView — interactions', () => {
     const inRow = briefRows.find(r => text(r).includes(DICT_EN['brief.input']))
     assert.ok(inRow !== undefined)
     await click(inRow)
-    assert.equal(pick.value, '4')
-    assert.ok(text(query(m.container, '.lc-br-elem-on')).includes('file output'))
+    assert.equal(pickValue(m), '4')
+    assert.ok(textOfElement(m.container, '.lc-br-elem-on').includes('file output'))
 
     const replyRow = briefRows.find(r => text(r).includes('reply two'))
     assert.ok(replyRow !== undefined)
     await click(replyRow)
-    assert.equal(pick.value, '6')
-    assert.ok(text(query(m.container, '.lc-br-elem-on')).includes('reply two'))
+    assert.equal(pickValue(m), '6')
+    assert.ok(textOfElement(m.container, '.lc-br-elem-on').includes('reply two'))
 
     await click(query(m.container, '.lc-bar[data-seq="6"]'))
     const lastReply = queryAll(m.container, '.lc-brief-row').find(r => text(r).includes('reply three'))
     assert.ok(lastReply !== undefined)
     await click(lastReply)
-    assert.equal(pick.value, 'live')
-    assert.ok(text(query(m.container, '.lc-br-elem-on')).includes('reply three'))
+    assert.equal(pickValue(m), 'live')
+    assert.ok(textOfElement(m.container, '.lc-br-elem-on').includes('reply three'))
     await m.unmount()
   })
 
-  test('composition legend hover lights the linked browser category', async () => {
-    const m = await mountRich('sv-link')
+  test('category hover links the composition legend, browser rows, timeline segments, and detail chips', async () => {
+    const m = await mountRich('sv-link-timeline')
     const comp = queryAll(m.container, '.lc-card').find(c => text(c).includes(DICT_EN['overview.title']))
     assert.ok(comp !== undefined)
 
-    const chip = query(comp, '.lc-legend .lc-chip')
-    await hover(chip)
-    assert.ok(query(m.container, '.lc-br-cat-row').className.includes('lc-br-cat-on'))
-    await unhover(chip)
+    const compChip = query(comp, '.lc-legend .lc-chip')
+    await hover(compChip)
+    assertElementHasClasses(m.container, '.lc-br-cat-row', ['lc-br-cat-on'])
+    await unhover(compChip)
     assert.ok(!query(m.container, '.lc-br-cat-row').className.includes('lc-br-cat-on'))
-    await m.unmount()
-  })
 
-  test('browser category hover lights the trend chart segments and the detail composition bar', async () => {
-    const m = await mountRich('sv-link-trend')
     const toolsRow = queryAll(m.container, '.lc-br-cat-row')[1]
     await hover(toolsRow)
-    assert.equal(query(m.container, '.lc-chart').getAttribute('data-catdim'), 'tools')
+    assertElementAttribute(m.container, '.lc-chart', 'data-catdim', 'tools')
     const detailBar = query(m.container, '.lc-detail .lc-stacked')
     assert.ok(detailBar.className.includes('lc-stacked-dim'))
-    assert.ok(queryAll(detailBar, '.lc-stacked-seg-on').length === 1)
-    assert.ok(queryAll(m.container, '.lc-detail .lc-chip-on').length === 1, 'the matching detail chip lights too')
+    assertElementCount(detailBar, '.lc-stacked-seg-on', 1)
+    assertElementCount(m.container, '.lc-detail .lc-chip-on', 1, 'the matching detail chip lights too')
 
     await unhover(toolsRow)
     assert.equal(query(m.container, '.lc-chart').hasAttribute('data-catdim'), false)
@@ -177,115 +184,109 @@ describe('ContextView — interactions', () => {
     assert.equal(query(m.container, '.lc-chart').hasAttribute('data-catdim'), false)
     assert.ok(!query(m.container, '.lc-detail .lc-stacked').className.includes('lc-stacked-dim'))
     await unhover(query(m.container, '.lc-stacked-free'))
-    await m.unmount()
-  })
 
-  test('trend panel chip hover feeds the shared category state back to the composition legend', async () => {
-    const m = await mountRich('sv-link-chip')
-    const chip = queryAll(m.container, '.lc-detail .lc-legend .lc-chip')[1]
-    await hover(chip)
-    assert.equal(query(m.container, '.lc-chart').getAttribute('data-catdim'), 'tools')
-    const comp = queryAll(m.container, '.lc-card').find(c => text(c).includes(DICT_EN['overview.title']))
-    assert.ok(comp !== undefined)
-    assert.equal(queryAll(comp, '.lc-legend .lc-chip-on').length, 1, 'the composition legend chip lights with it')
-    await unhover(chip)
+    const detailChip = queryAll(m.container, '.lc-detail .lc-legend .lc-chip')[1]
+    await hover(detailChip)
+    assertElementAttribute(m.container, '.lc-chart', 'data-catdim', 'tools')
+    assertElementCount(comp, '.lc-legend .lc-chip-on', 1, 'the composition legend chip lights with it')
+    await unhover(detailChip)
     assert.equal(query(m.container, '.lc-chart').hasAttribute('data-catdim'), false)
     await m.unmount()
   })
 
-  test('expanding a browser category focuses the trend bars on it; collapsing restores all', async () => {
+  test('expanding a browser category focuses the timeline bars on it; collapsing restores all', async () => {
     const m = await mountRich('sv-focus')
-    assert.equal(text(query(m.container, '.lc-axis-top')), '420', 'unfocused: the axis tops at the largest whole-bar total')
-    assert.equal(queryAll(m.container, '.lc-bar[data-seq="4"] .lc-bar-stack > .lc-cat-seg').length, 5)
+    assertElementText(m.container, '.lc-axis-top', '420', 'unfocused: the axis tops at the largest whole-bar total')
+    assertElementCount(m.container, '.lc-bar[data-seq="4"] .lc-bar-stack > .lc-cat-seg', 5)
 
-    // Row 5 is assistant (row 4 the empty skill bucket); focusing it rescales the axis to its own max.
     await click(queryAll(m.container, '.lc-br-cat-row')[5])
-    assert.equal(text(query(m.container, '.lc-axis-top')), '80')
+    assertElementText(m.container, '.lc-axis-top', '80')
     const segs = queryAll(m.container, '.lc-bar .lc-bar-stack > .lc-cat-seg')
     assert.equal(segs.length, 3)
     for (const s of segs) assert.equal(s.getAttribute('data-cat'), 'assistant')
 
     await click(queryAll(m.container, '.lc-br-cat-row')[5])
-    assert.equal(text(query(m.container, '.lc-axis-top')), '420')
-    assert.equal(queryAll(m.container, '.lc-bar[data-seq="4"] .lc-bar-stack > .lc-cat-seg').length, 5)
+    assertElementText(m.container, '.lc-axis-top', '420')
+    assertElementCount(m.container, '.lc-bar[data-seq="4"] .lc-bar-stack > .lc-cat-seg', 5)
     await m.unmount()
   })
 
-  test('the adaptive switch rides the trend title and toggles mount-locally', async () => {
-    const m = await mountRich('sv-adaptive')
-    const card = queryAll(m.container, '.lc-card').find(c => text(c).includes(DICT_EN['trend.title']))
-    assert.ok(card !== undefined)
-    const titleText = query(card, '.lc-card-title-text')
-    assert.equal(text(titleText), DICT_EN['trend.title'])
-
-    const toggleOf = () => buttonByText(m.container, DICT_EN['trend.adaptive'])
-    const modsGroupOf = () => buttonByText(m.container, DICT_EN['trend.dna']).parentElement as HTMLElement
-    assert.ok(modsGroupOf().className.includes('lc-trend-mods'))
-    assert.equal(modsGroupOf().previousElementSibling, titleText)
-    assert.equal(toggleOf().parentElement, modsGroupOf())
-    assert.equal(toggleOf().previousElementSibling, buttonByText(m.container, DICT_EN['trend.dna']), 'Adaptive rides right of DNA inside the group')
-    assert.equal(toggleOf().getAttribute('title'), DICT_EN['trend.adaptiveHint'])
-    assert.ok(!toggleOf().className.includes('lc-gran-on'), 'off at mount')
-
-    await click(toggleOf())
-    assert.ok(toggleOf().className.includes('lc-gran-on'))
-    assert.equal(text(query(m.container, '.lc-axis-top')), '420')
-    await click(toggleOf())
-    assert.ok(!toggleOf().className.includes('lc-gran-on'))
-    assert.equal(text(query(m.container, '.lc-axis-top')), '420')
-    await m.unmount()
-  })
-
-  test('the duration toggle overlays the active-time curve with a right-hand quartile axis', async () => {
+  test('the metric selector switches the curve and the right-hand axis; Adaptive toggles mount-locally', async () => {
     const View = makeView(new TestClientCtx())
     const m = await mount(h(View, {
       sessionId: 'sv-ms-curve',
       useProjection: projectionsFor(timeline({
         requests: [
-          { seq: 2, turn: 1, step: 1, time: T0 + 1000, system: 100, tools: 200, user: 10, inject: 0, assistant: 20, tool: 0, total: 330, activeMs: 1000 },
-          { seq: 4, turn: 1, step: 2, time: T0 + 3000, system: 100, tools: 200, user: 10, inject: 0, assistant: 60, tool: 30, total: 400, activeMs: 2000 },
+          { seq: 2, turn: 1, step: 1, time: T0 + 1000, system: 100, tools: 200, user: 10, inject: 0, assistant: 20, tool: 0, total: 330, activeMs: 1000, tps: 30, prompt: 100, cacheRead: 50 },
+          { seq: 4, turn: 1, step: 2, time: T0 + 3000, system: 100, tools: 200, user: 10, inject: 0, assistant: 60, tool: 30, total: 400, activeMs: 2000, tps: 60, prompt: 100, cacheRead: 100 },
         ],
       })),
     }))
 
-    const msBtn = () => buttonByText(m.container, DICT_EN['trend.duration'])
-    const group = msBtn().parentElement as HTMLElement
-    assert.ok(group.className.includes('lc-trend-mods'))
-    assert.equal(msBtn().getAttribute('title'), DICT_EN['trend.durationTip'])
-    assert.equal(msBtn().previousElementSibling, buttonByText(m.container, DICT_EN['trend.adaptive']), 'Duration rides right of the adaptive switch')
-    // The settings default (show) mounts the overlay ON: the curve spans the two stamped bars and the
-    // right axis reads the 2s peak (jsdom's zero-width viewport keeps the whole-log scale).
-    assert.ok(msBtn().className.includes('lc-gran-on'), 'on at mount (the settings default)')
-    assert.equal(queryAll(m.container, '.lc-duration polyline:not(.lc-dur-halo)').length, 1)
-    assert.equal(text(query(m.container, '.lc-axis-r .lc-axis-top')), '2.0s')
-    assert.equal(text(query(m.container, '.lc-axis-r .lc-axis-mid')), '1.0s')
+    const group = query(m.container, '.lc-timeline-metric')
+    const trigger = query<HTMLButtonElement>(group, '.lc-br-pick')
+    assert.equal(group.previousElementSibling, query(m.container, '.lc-timeline-mods'), 'the metric picker follows the view modes')
+    assert.ok(group.nextElementSibling?.className.includes('lc-timeline-ctl'), 'the metric picker precedes the step and mode switches')
+    assert.equal(trigger.dataset.value, 'duration', 'duration at mount')
+    assert.equal(text(trigger), DICT_EN['timeline.duration'])
+    assert.equal(trigger.getAttribute('aria-label'), `${DICT_EN['timeline.metric']}: ${DICT_EN['timeline.duration']}`)
+    assert.equal(trigger.title, DICT_EN['timeline.durationTip'])
+    assertElementCount(m.container, '.lc-duration polyline:not(.lc-dur-halo)', 1)
+    assertElementText(m.container, '.lc-axis-r .lc-axis-top', '2.0s')
+    assertElementText(m.container, '.lc-axis-r .lc-axis-mid', '1.0s')
 
-    await click(msBtn())
-    assert.ok(!msBtn().className.includes('lc-gran-on'))
-    assert.equal(queryAll(m.container, '.lc-duration').length, 0)
-    assert.equal(queryAll(m.container, '.lc-axis-r').length, 0)
+    await click(trigger)
+    assertElementTexts(document.body, '.lc-br-pick-opt', [DICT_EN['timeline.duration'], DICT_EN['timeline.tps'], DICT_EN['timeline.cacheAxis'], DICT_EN['timeline.none']], 'duration, tps, cache and the opt-out')
+    assertElementAttribute(document.body, '.lc-br-pick-opt[data-value="duration"]', 'aria-selected', 'true')
+    assertElementAttribute(document.body, '.lc-br-pick-opt[data-value="tps"]', 'title', DICT_EN['timeline.tpsTip'])
+    assertElementAttribute(document.body, '.lc-br-pick-opt[data-value="none"]', 'aria-label', DICT_EN['timeline.noneAria'])
+    await click(query(document.body, '.lc-br-pick-opt[data-value="tps"]'))
+    assert.equal(trigger.dataset.value, 'tps')
+    assert.equal(trigger.title, DICT_EN['timeline.tpsTip'])
+    assertElementText(m.container, '.lc-axis-r .lc-axis-top', '60')
 
-    await click(msBtn())
-    assert.equal(queryAll(m.container, '.lc-duration polyline:not(.lc-dur-halo)').length, 1)
-    assert.equal(queryAll(m.container, '.lc-axis-r').length, 1)
+    await click(trigger)
+    await click(query(document.body, '.lc-br-pick-opt[data-value="cache"]'))
+    assert.equal(trigger.title, DICT_EN['timeline.cacheTip'])
+    assertElementText(m.container, '.lc-axis-r .lc-axis-top', '100%')
+    assertElementText(m.container, '.lc-axis-r .lc-axis-mid', '50%')
+
+    await click(trigger)
+    await click(query(document.body, '.lc-br-pick-opt[data-value="none"]'))
+    assert.equal(trigger.dataset.value, 'none')
+    assert.equal(text(trigger), DICT_EN['timeline.none'])
+    assert.equal(trigger.getAttribute('aria-label'), `${DICT_EN['timeline.metric']}: ${DICT_EN['timeline.noneAria']}`)
+    assert.equal(trigger.title, DICT_EN['timeline.noneTip'])
+    assertElementMissing(m.container, '.lc-axis-r', 'the opt-out frees the axis gutter')
+    assertElementCount(m.container, '.lc-duration', 0, 'the opt-out draws no curve')
+
+    await click(trigger)
+    await click(query(document.body, '.lc-br-pick-opt[data-value="duration"]'))
+    assert.equal(trigger.dataset.value, 'duration')
+    assertElementText(m.container, '.lc-axis-r .lc-axis-top', '2.0s')
+
+    const adaptive = () => buttonByText(m.container, DICT_EN['timeline.adaptive'])
+    assert.ok(!adaptive().className.includes('lc-gran-on'), 'off at mount')
+    await click(adaptive())
+    assert.ok(adaptive().className.includes('lc-gran-on'))
+    await click(adaptive())
+    assert.ok(!adaptive().className.includes('lc-gran-on'))
     await m.unmount()
   })
 
-  test('the trend card\'s DNA toggle fingerprints the bars, combinable with Delta', async () => {
-    const m = await mountRich('sv-trend-dna')
-    const dnaBtn = () => buttonByText(m.container, DICT_EN['trend.dna'])
+  test('the timeline card\'s DNA toggle fingerprints the bars, combinable with Delta', async () => {
+    const m = await mountRich('sv-timeline-dna')
+    const dnaBtn = () => buttonByText(m.container, DICT_EN['timeline.dna'])
     assert.ok(!dnaBtn().className.includes('lc-gran-on'), 'off at mount')
     const dnaGroup = dnaBtn().parentElement as HTMLElement
-    assert.ok(dnaGroup.className.includes('lc-trend-mods'))
-    assert.equal(dnaBtn().getAttribute('title'), DICT_EN['trend.dnaTip'])
-    assert.equal(dnaBtn().nextElementSibling, buttonByText(m.container, DICT_EN['trend.adaptive']), 'DNA rides left of the adaptive switch')
+    assert.ok(dnaGroup.className.includes('lc-timeline-mods'))
+    assert.equal(dnaBtn().getAttribute('title'), DICT_EN['timeline.dnaTip'])
+    assert.equal(dnaBtn().nextElementSibling, buttonByText(m.container, DICT_EN['timeline.adaptive']), 'DNA rides left of the adaptive switch')
 
     await click(dnaBtn())
     assert.ok(dnaBtn().className.includes('lc-gran-on'))
-    assert.equal(queryAll(m.container, '.lc-bar-dna').length, 3)
-    assert.equal(text(query(m.container, '.lc-axis-top')), '420')
+    assertElementCount(m.container, '.lc-bar-dna', 3)
 
-    // The strip reads in the model's read order: the tool schema leads, then the messages by seq.
     const g = query(m.container, '.lc-bar[data-seq="4"] .lc-bar-dna').style.background
     const amberAt = g.indexOf('color-amber-500')
     const greenAt = g.indexOf('color-green-500')
@@ -293,48 +294,81 @@ describe('ContextView — interactions', () => {
     const tealAt = g.indexOf('color-teal-500')
     assert.ok(amberAt >= 0 && greenAt > amberAt && blueAt > greenAt && tealAt > blueAt, g)
 
-    // DNA + Delta: the mode switch stays live and each bar diffs its bands against the previous one —
-    // the first bar carries no change, and the axis turns signed around a zero line.
     await click(buttonByText(m.container, DICT_EN['gran.delta']))
-    assert.equal(queryAll(m.container, '.lc-bar-dna').length, 2)
-    assert.ok(text(query(m.container, '.lc-axis-mid')).includes('0'), 'the delta zero line label rides the axis')
+    assertElementCount(m.container, '.lc-bar-dna', 2)
+    assert.ok(textOfElement(m.container, '.lc-axis-mid').includes('0'), 'the delta zero line label rides the axis')
 
     await click(dnaBtn())
     assert.ok(!dnaBtn().className.includes('lc-gran-on'))
-    assert.equal(queryAll(m.container, '.lc-bar-dna').length, 0)
-    assert.ok(queryAll(m.container, '.lc-bar-up').length > 0, 'delta arms are back')
+    assertElementCount(m.container, '.lc-bar-dna', 0)
+    assertElementExists(m.container, '.lc-bar-up', 'delta arms are back')
+
+    const browserDna = () => query(m.container, '.lc-br-dna-ctl .lc-gran-btn')
+    await click(dnaBtn())
+    assert.ok(browserDna().className.includes('lc-gran-on'), 'the browser follows the timeline toggle')
+    assertElementCount(m.container, '.lc-br-bar-dna', 1)
+    await click(browserDna())
+    assert.ok(!dnaBtn().className.includes('lc-gran-on'), 'the timeline follows the browser toggle')
+    assertElementCount(m.container, '.lc-br-bar-dna', 0)
     await m.unmount()
   })
 
-  test('the trend and browser DNA toggles move as one', async () => {
-    const m = await mountRich('sv-dna-link')
-    const trendDna = () => buttonByText(m.container, DICT_EN['trend.dna'])
-    const browserDna = () => query(m.container, '.lc-br-dna-ctl .lc-gran-btn')
-    assert.ok(!trendDna().className.includes('lc-gran-on') && !browserDna().className.includes('lc-gran-on'), 'both off at mount')
+  test('Delta arms Adaptive and links the browser switch; Overview suppresses the link', async () => {
+    const m = await mountRich('sv-timeline-delta-link')
+    const timelineDelta = () => buttonByText(m.container, DICT_EN['gran.delta'])
+    const browserDelta = () => queryAll(m.container, '.lc-br-mode-ctl .lc-gran-btn').find(b => text(b) === DICT_EN['gran.delta']) as HTMLElement
+    const browserTotal = () => queryAll(m.container, '.lc-br-mode-ctl .lc-gran-btn').find(b => text(b) === DICT_EN['gran.total']) as HTMLElement
+    const adaptive = () => buttonByText(m.container, DICT_EN['timeline.adaptive'])
+    const overview = () => buttonByText(m.container, DICT_EN['timeline.overview'])
+    assert.ok(!browserDelta().className.includes('lc-gran-on'), 'off at mount')
 
-    await click(trendDna())
-    assert.ok(browserDna().className.includes('lc-gran-on'), 'the browser follows the trend toggle')
-    assert.equal(queryAll(m.container, '.lc-br-bar-dna').length, 1)
+    await click(timelineDelta())
+    assert.ok(timelineDelta().className.includes('lc-gran-on'))
+    assert.ok(browserDelta().className.includes('lc-gran-on'), 'the browser follows the timeline Delta')
+    assert.ok(adaptive().className.includes('lc-gran-on'), 'Delta arms Adaptive')
+    assert.ok(textOfElement(m.container, '.lc-br-meta').includes('Added ≈'))
 
-    await click(browserDna())
-    assert.ok(!trendDna().className.includes('lc-gran-on'), 'the trend follows the browser toggle')
-    assert.equal(queryAll(m.container, '.lc-bar-dna').length, 0)
-    assert.equal(queryAll(m.container, '.lc-br-bar-dna').length, 0)
+    await click(buttonByText(m.container, DICT_EN['gran.total']))
+    assert.ok(!timelineDelta().className.includes('lc-gran-on'))
+    assert.ok(adaptive().className.includes('lc-gran-on'), 'leaving Delta keeps Adaptive as set')
+
+    await click(timelineDelta())
+    await click(adaptive())
+    assert.ok(!adaptive().className.includes('lc-gran-on'), 'Adaptive stays switchable under Delta')
+    await click(timelineDelta())
+    assert.ok(!adaptive().className.includes('lc-gran-on'), 're-clicking the active Delta chip keeps the opt-out')
+
+    await click(browserTotal())
+    assert.ok(!timelineDelta().className.includes('lc-gran-on'), 'the timeline follows the browser switch')
+    assert.ok(!browserDelta().className.includes('lc-gran-on'))
+
+    await click(browserDelta())
+    assert.ok(browserDelta().className.includes('lc-gran-on'), 'the browser can switch it back on')
+    assert.ok(timelineDelta().className.includes('lc-gran-on'), 'the timeline follows that direction too')
+    assert.ok(adaptive().className.includes('lc-gran-on'), 'the linked switch arms Adaptive too')
+
+    await click(overview())
+    assert.ok(overview().className.includes('lc-gran-on'))
+    assert.ok(!adaptive().className.includes('lc-gran-on'), 'Overview clears Adaptive')
+    await click(buttonByText(m.container, DICT_EN['gran.total']))
+    await click(timelineDelta())
+    assert.ok(overview().className.includes('lc-gran-on'), 'Overview keeps the face')
+    assert.ok(!adaptive().className.includes('lc-gran-on'), 'Overview suppresses the Delta-to-Adaptive link')
+
+    await click(buttonByText(m.container, DICT_EN['gran.total']))
+    assert.ok(!timelineDelta().className.includes('lc-gran-on'))
+    assert.ok(!browserDelta().className.includes('lc-gran-on'))
     await m.unmount()
   })
 
   test('clicking a DNA band reveals that item in the Context browser', async () => {    const m = await mountRich('sv-dna-reveal')
-    await click(buttonByText(m.container, DICT_EN['trend.dna']))
-    // Give the strip a real 112px stack area, then click its very top: the hit is the LAST band of
-    // bar seq 4, the 'file output' tool result (system and the header lead the strip below it).
+    await click(buttonByText(m.container, DICT_EN['timeline.dna']))
     const dnaDiv = query(m.container, '.lc-bar[data-seq="4"] .lc-bar-dna')
-    dnaDiv.getBoundingClientRect = () => ({ top: 0, left: 0, right: 14, bottom: 112, width: 14, height: 112, x: 0, y: 0, toJSON: () => null }) as DOMRect
+    dnaDiv.getBoundingClientRect = () => ({ top: 0, left: 0, right: 14, bottom: 112, width: 14, height: 112, x: 0, y: 0, toJSON: () => null })
     await act(async () => { dnaDiv.dispatchEvent(new MouseEvent('click', { bubbles: true, clientY: 0 })) })
     await flush()
-    // The browser left the live surface for the bar's step and opened the node's row — the pin alone
-    // would only select the step (accordion reset), so the open row is the reveal.
-    assert.equal(query<HTMLSelectElement>(m.container, 'select.lc-br-pick').value, '4')
-    assert.ok(text(query(m.container, '.lc-br-elem-on')).includes('file output'))
+    assert.equal(pickValue(m), '4')
+    assert.ok(textOfElement(m.container, '.lc-br-elem-on').includes('file output'))
     await m.unmount()
   })
 
@@ -342,11 +376,9 @@ describe('ContextView — interactions', () => {
     const m = await mountRich('sv-delta')
     const chart = query(m.container, '.lc-chart')
     await click(buttonByText(m.container, DICT_EN['gran.delta']))
-    // Default active bar is the newest: detail is the signed change vs its predecessor.
     assert.ok(queryAll(m.container, '.lc-detail-tag').some(el => text(el) === DICT_EN['gran.delta']))
-    // Hovering the FIRST bar pairs it with null (change from zero).
     await hover(query(m.container, '.lc-bar[data-seq="2"]'))
-    assert.ok(query(m.container, '.lc-bar[data-seq="2"]').className.includes('lc-bar-hovered'))
+    assertElementHasClasses(m.container, '.lc-bar[data-seq="2"]', ['lc-bar-hovered'])
     assert.ok(queryAll(m.container, '.lc-detail-tag').some(el => text(el) === DICT_EN['gran.delta']))
     await unhover(chart)
     await click(buttonByText(m.container, DICT_EN['gran.total']))
@@ -354,25 +386,29 @@ describe('ContextView — interactions', () => {
     await m.unmount()
   })
 
-  test('event-kind filter narrows, unions, drops, and resets', async () => {
+  test('the event-kind filter is a single choice with an all reset', async () => {
     const m = await mountRich('sv-kinds')
     const countEvents = () => queryAll(m.container, '.lc-event').length
-    const kindBtn = (k: string) => query(m.container, `.lc-kinds [data-kind="${k}"]`) as HTMLElement
+    const kindBtn = (k: string) => query(m.container, `.lc-kinds [data-kind="${k}"]`)
+    const activeKinds = () => queryAll(m.container, '.lc-kinds .lc-gran-on').map(el => el.getAttribute('data-kind'))
     assert.equal(countEvents(), 2)
-    // The buttons carry their per-kind tallies (richTimeline: 1 inject, 1 compaction, 0 prunes).
-    assert.deepEqual(
-      queryAll(m.container, '.lc-kinds .lc-kind-n').map(el => text(el)),
-      ['1', '1', '0'],
-    )
+    assert.deepEqual(activeKinds(), ['all'])
+    assertElementTexts(m.container, '.lc-kinds .lc-kind-n', ['2', '1', '1', '0', '0'])
+    assert.ok(kindBtn('inject').className.includes('lc-kind-inject'), 'an idle kind keeps its hue')
+    assert.ok(text(kindBtn('model')).startsWith(DICT_EN['kind.modelSwitch']), 'the switch filter names the model')
 
     await click(kindBtn('inject'))
     assert.equal(countEvents(), 1)
+    assert.deepEqual(activeKinds(), ['inject'])
     await click(kindBtn('compaction'))
-    assert.equal(countEvents(), 2)
+    assert.equal(countEvents(), 1, 'a second kind replaces the first instead of unioning')
+    assert.deepEqual(activeKinds(), ['compaction'])
     await click(kindBtn('compaction'))
-    assert.equal(countEvents(), 1)
-    await click(kindBtn('inject'))
+    assert.equal(countEvents(), 1, 'the picked kind stays picked')
+    await click(kindBtn('all'))
     assert.equal(countEvents(), 2)
+    assert.deepEqual(activeKinds(), ['all'])
     await m.unmount()
   })
+})
 })

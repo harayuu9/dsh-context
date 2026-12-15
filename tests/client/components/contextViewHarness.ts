@@ -6,12 +6,10 @@ import { makeContextView } from '../../../src/client/components/contextView'
 import { makeAgentHeads } from '../../../src/client/agentHeads'
 import { resetTimelineDetailStores } from '../../../src/client/timelineSource'
 import { createContextSettings } from '../../../src/client/settings'
-import type { UseChatLike } from '../../../src/client/services'
-import type { ContextTimeline } from '../../../src/shared/types'
+import type { ContextEventRecord, ContextTimeline, RequestRecord, SurfaceNode, TimelineCounts } from '../../../src/shared/types'
 import { TestClientCtx, asClientCtx } from '../helpers/harness'
 import { makeKit, mount, query, queryAll, text } from '../helpers/kit'
 
-// Keep pluginInfo's npm-registry probe inert ('0.0.0-dev' short-circuits it anyway).
 vi.stubGlobal('fetch', () => Promise.resolve({ ok: false } as Response))
 
 const kit = makeKit()
@@ -19,13 +17,39 @@ const kit = makeKit()
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
-  // The cold-start share is page-lifetime per session: drop it so one test's cold read never leaks its
-  // failed/ready state into a later test that reuses the same session id.
   resetTimelineDetailStores()
 })
 
+function countsOf(requests: readonly RequestRecord[], events: readonly ContextEventRecord[]): TimelineCounts {
+  const turns = new Set<number>()
+  for (const request of requests) turns.add(request.turn ?? 0)
+  let injects = 0
+  let compactions = 0
+  let prunes = 0
+  let modelSwitches = 0
+  const skills = new Set<string>()
+  for (const event of events) {
+    if (event.kind === 'inject') injects++
+    else if (event.kind === 'compaction') compactions++
+    else if (event.kind === 'prune') prunes++
+    else if (event.kind === 'model') modelSwitches++
+    if (event.sub === 'skill' && typeof event.name === 'string' && event.name !== '') skills.add(event.name)
+  }
+  return { turns: turns.size, steps: requests.length, events: events.length, injects, compactions, prunes, modelSwitches, skills: skills.size }
+}
+
+function tallyOf(nodes: readonly SurfaceNode[]): Record<string, number> {
+  const tally: Record<string, number> = {}
+  for (const node of nodes) {
+    if (node.cat !== 'tool' && !(node.cat === 'skill' && node.tool !== undefined)) continue
+    if (typeof node.tool !== 'string' || node.tool === '') continue
+    tally[node.tool] = (tally[node.tool] ?? 0) + 1
+  }
+  return tally
+}
+
 export function timeline(over: Record<string, unknown> = {}): ContextTimeline {
-  return {
+  const view = {
     ok: true,
     current: { system: 100, tools: 200, user: 300, inject: 50, skill: 0, assistant: 400, tool: 150, total: 1200 },
     requests: [],
@@ -35,11 +59,13 @@ export function timeline(over: Record<string, unknown> = {}): ContextTimeline {
     archive: [],
     ...over,
   } as ContextTimeline
+  view.counts ??= countsOf(view.requests, view.events)
+  view.toolTally ??= tallyOf(view.nodes)
+  return view
 }
 
 export const T0 = 1700000000000
 
-/** Two steps of one turn plus a turn-less trailing step, with their nodes. */
 export function richTimeline(over: Record<string, unknown> = {}): ContextTimeline {
   return timeline({
     model: 'deepseek-v4-flash',
@@ -78,7 +104,6 @@ export function makeView(ctx: TestClientCtx, settings = createContextSettings())
   return makeContextView(asClientCtx(ctx), kit, settings, makeAgentHeads())
 }
 
-/** Settings bound to a ready Host form carrying `value`, so specs can pin mount-time defaults. */
 export function settingsWith(value: Record<string, unknown>) {
   const settings = createContextSettings()
   settings.attach({
@@ -95,14 +120,12 @@ export function buttonByText(container: ParentNode, label: string): HTMLElement 
   return hit
 }
 
-/** A bare shared-scrollport stand-in for views that probe `[data-conversation-scroll]`. */
 export function makeScroller(): HTMLElement {
   const scroller = document.createElement('div')
   scroller.setAttribute('data-conversation-scroll', '')
   return scroller
 }
 
-/** A scrollport the reveal probes can see as operative (jsdom lays out nothing): fixed overflow metrics. */
 export function overflowingScroller(scrollHeight: number, clientHeight = 300): HTMLElement {
   const scroller = makeScroller()
   scroller.style.overflowY = 'auto'
@@ -111,14 +134,20 @@ export function overflowingScroller(scrollHeight: number, clientHeight = 300): H
   return scroller
 }
 
-/** The event row carrying `label`, and its label link (the card lists newest-first). */
 export function eventLink(container: ParentNode, label: string): HTMLElement {
   const row = queryAll(container, '.lc-event').find(r => text(r).includes(label))
   assert.ok(row !== undefined, `no event row labelled ${label}`)
   return query(row, '.lc-event-jump')
 }
 
-/** Mount inside a `[data-conversation-scroll]` scroller so the view's shared-scrollport probes find it. */
+export function stubRevealRects(scroller: HTMLElement, topOf: (el: Element) => number = () => 0) {
+  return vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    const inScroller = !this.hasAttribute('data-conversation-scroll')
+    const top = this.hasAttribute('data-conversation-scroll') ? 100 : topOf(this)
+    return { top: inScroller ? top - scroller.scrollTop : top } as DOMRect
+  })
+}
+
 export async function mountInScroller(el: ReactElement, scroller: HTMLElement) {
   const inner = document.createElement('div')
   scroller.appendChild(inner)
@@ -143,7 +172,6 @@ export async function mountInScroller(el: ReactElement, scroller: HTMLElement) {
   }
 }
 
-/** Full projection over two steps of one turn plus a turn-less step. */
 export async function mountRich(sessionId: string) {
   const View = makeView(new TestClientCtx())
   const m = await mount(h(View, {
@@ -152,8 +180,7 @@ export async function mountRich(sessionId: string) {
       contextHeaders: { headers: [{ seq: 1, time: T0, system: 'SYS', tools: [{ name: 'bash', tokens: 12, description: 'run' }] }] },
     }),
     useChat: (sel =>
-        sel({
-          legacy: { nodes: [] } })) as UseChatLike,
+        sel({ legacy: { nodes: [] } })),
   }))
   return m
 }

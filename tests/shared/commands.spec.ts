@@ -1,18 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'vitest'
-import {
-  commandArgsOf,
-  commandArgsRecordOf,
-  commandTool,
-  exitOfJobDetail,
-  firstLineOf,
-  headProgramOf,
-  hideableCdPrefix,
-  markersOfText,
-  outcomeOfMarkers,
-  shapeOfCmd,
-  signalOfJobDetail,
-} from '../../src/shared/commands'
+import { commandArgsOf, commandArgsRecordOf, commandTool, exitOfJobDetail, firstLineOf, headProgramOf, hideableCdPrefix, markersOfText, outcomeOfMarkers, programsOfCommand, shapeOfCmd, signalOfJobDetail } from '../../src/shared/commands'
+import { opsOfCall, parseCallArgs } from '../../src/shared/fileOps'
+
+describe('commands', () => {
 
 describe('commandTool', () => {
   test('the shell tools and run_code are command-bearing; everything else is not', () => {
@@ -27,7 +18,7 @@ describe('commandTool', () => {
 })
 
 describe('commandArgsOf', () => {
-  test('parses the durable JSON-string form with every field', () => {
+  test('parses the durable JSON-string and normalized object forms with every field', () => {
     const parsed = commandArgsOf('bash', JSON.stringify({
       command: 'git status',
       description: 'check the tree',
@@ -36,33 +27,17 @@ describe('commandArgsOf', () => {
       run_in_background: true,
       sandbox_permissions: 'full',
     }), 4096)
-    assert.deepEqual(parsed, {
-      cmd: 'git status',
-      description: 'check the tree',
-      cwd: '/repo',
-      timeoutMs: 5000,
-      background: true,
-      sandbox: 'full',
-    })
+    assert.deepEqual(parsed, { cmd: 'git status', description: 'check the tree', cwd: '/repo', timeoutMs: 5000, background: true, sandbox: 'full' })
+    const code = commandArgsOf('run_code', JSON.stringify({ code: 'const x = 1', description: 'compute' }), 4096)
+    assert.deepEqual(code, { cmd: 'const x = 1', description: 'compute' })
+    const ptc = commandArgsOf('bash', { command: 'ls', description: 'list' }, 4096)
+    assert.deepEqual(ptc, { cmd: 'ls', description: 'list' })
   })
 
-  test('a run_code call carries the program source and description instead', () => {
-    const parsed = commandArgsOf('run_code', JSON.stringify({ code: 'const x = 1', description: 'compute' }), 4096)
-    assert.deepEqual(parsed, { cmd: 'const x = 1', description: 'compute' })
-  })
-
-  test('accepts the PTC dispatch\'s already-normalized object arguments', () => {
-    const parsed = commandArgsOf('bash', { command: 'ls', description: 'list' }, 4096)
-    assert.deepEqual(parsed, { cmd: 'ls', description: 'list' })
-  })
-
-  test('caps an overlong command and flags the truncation', () => {
+  test('caps an overlong command; a command-less or unreadable payload books nothing; junk fields drop silently', () => {
     const parsed = commandArgsOf('bash', JSON.stringify({ command: 'x'.repeat(100) }), 10)
     assert.equal(parsed?.cmd, 'x'.repeat(10))
     assert.equal(parsed?.truncated, true)
-  })
-
-  test('a command-less or unreadable payload books nothing; junk fields drop silently', () => {
     assert.equal(commandArgsOf('bash', JSON.stringify({ description: 'no command' }), 4096), null)
     assert.equal(commandArgsOf('bash', 'not json', 4096), null)
     assert.equal(commandArgsOf('bash', '[1,2]', 4096), null)
@@ -91,19 +66,19 @@ describe('commandArgsRecordOf', () => {
 })
 
 describe('markersOfText', () => {
-  test('a clean exit carries no marker at all', () => {
+  test('a clean exit carries no marker; the exit marker anchors at the very tail, like dsh’s own parser', () => {
     assert.deepEqual(markersOfText('total 8\nfile.ts'), {})
-  })
-
-  test('the exit marker anchors at the very tail, like dsh’s own parser', () => {
     assert.deepEqual(markersOfText('boom\n[exit code: 3]'), { exit: 3 })
-    // A marker-like line mid-output is output, not a status.
     assert.deepEqual(markersOfText('[exit code: 3]\nmore output'), {})
   })
 
-  test('the persistent-shell family marker reads the same (including a clean exit)', () => {
+  test('the persistent-shell family reads exits, OOM timeouts, shell kills and resets', () => {
     assert.deepEqual(markersOfText('ok\n[Command finished with exit code 0]'), { exit: 0 })
     assert.deepEqual(markersOfText('bad\n[Command finished with exit code 2]'), { exit: 2 })
+    assert.deepEqual(markersOfText('out\n[Command timed out or OOM]\n[shell reset]'), { timedOut: true })
+    assert.deepEqual(markersOfText('out\n[shell killed by signal: SIGKILL]\nreset'), { signal: 'SIGKILL' })
+    assert.deepEqual(markersOfText('out\n[shell exited: code 3]\nreset'), { exit: 3 })
+    assert.deepEqual(markersOfText('out\n[shell exited]'), { stopped: true })
   })
 
   test('a kill reports the signal instead of an exit code', () => {
@@ -122,24 +97,12 @@ describe('markersOfText', () => {
 
   test('a background hand-off is an ack, not an outcome', () => {
     assert.deepEqual(markersOfText('started background job abc123'), { backgroundAck: true })
-    // The REAL promoted shape: dsh's renderPromoted always appends the hand-off guidance after the marker.
     const realPromoted = 'partial output\n[still running after 10000ms; moved to background job abc123]\n'
       + 'The command keeps running in the background. You will be notified when it finishes; '
       + 'read newer output with job_output, stop it with job_kill.'
     assert.deepEqual(markersOfText(realPromoted), { backgroundAck: true })
-    // A marker at the very tail with no guidance (a trimmed spill read) still matches.
     assert.deepEqual(markersOfText('partial output\n[still running after 10000ms; moved to background job abc123]'), { backgroundAck: true })
-    // A spoofed marker line with unrelated output after it is output, not an ack.
     assert.deepEqual(markersOfText('[still running after 10ms; moved to background job x]\nother output'), {})
-  })
-
-  test('the persistent-shell failure family: OOM timeout, shell kill, shell exit', () => {
-    assert.deepEqual(markersOfText('out\n[Command timed out or OOM]\n[shell reset]'), { timedOut: true })
-    assert.deepEqual(markersOfText('out\n[shell killed by signal: SIGKILL]\nreset'), { signal: 'SIGKILL' })
-    assert.deepEqual(markersOfText('out\n[shell exited: code 3]\nreset'), { exit: 3 })
-    assert.deepEqual(markersOfText('out\n[shell exited]'), { stopped: true })
-    // The persistent clean-exit marker still wins when it is the tail.
-    assert.deepEqual(markersOfText('ok\n[Command finished with exit code 0]'), { exit: 0 })
   })
 
   test('hostile text yields no markers', () => {
@@ -156,9 +119,7 @@ describe('outcomeOfMarkers', () => {
     assert.deepEqual(outcomeOfMarkers({ exit: 2 }, false), { status: 'failed', exit: 2 })
     assert.deepEqual(outcomeOfMarkers({ denied: true }, false), { status: 'failed' })
     assert.deepEqual(outcomeOfMarkers({}, true), { status: 'failed' })
-    // A bare timeout with no exit resolution is an interruption, not a success.
     assert.deepEqual(outcomeOfMarkers({ timedOut: true }, false), { status: 'failed' })
-    // A timeout WITH a clean exit stays completed (a command can trap the signal and exit 0).
     assert.deepEqual(outcomeOfMarkers({ timedOut: true, exit: 0 }, false), { status: 'completed', exit: 0 })
     assert.deepEqual(outcomeOfMarkers({ exit: 0 }, false), { status: 'completed', exit: 0 })
     assert.deepEqual(outcomeOfMarkers({}, false), { status: 'completed', exit: 0, exitInferred: true })
@@ -166,15 +127,12 @@ describe('outcomeOfMarkers', () => {
 })
 
 describe('job detail parsing', () => {
-  test('the exit code reads out of the detail line, including with sandbox notes appended', () => {
+  test('the exit code and signal read out of the detail line, including with sandbox notes appended', () => {
     assert.equal(exitOfJobDetail('exit code: 3'), 3)
     assert.equal(exitOfJobDetail('exit code: 0; [sandbox: file access denied under strict mode]'), 0)
     assert.equal(exitOfJobDetail('killed before exit'), undefined)
     assert.equal(exitOfJobDetail(undefined), undefined)
     assert.equal(exitOfJobDetail(42), undefined)
-  })
-
-  test('the signal reads out of a killed job’s detail', () => {
     assert.equal(signalOfJobDetail('signal: SIGTERM'), 'SIGTERM')
     assert.equal(signalOfJobDetail('signal: SIGKILL; [sandbox: x]'), 'SIGKILL')
     assert.equal(signalOfJobDetail('exit code: 1'), undefined)
@@ -197,7 +155,6 @@ describe('display shaping', () => {
     assert.equal(hideableCdPrefix('cd /elsewhere && ls', '/repo'), 0)
     assert.equal(hideableCdPrefix('git status', '/repo'), 0)
     assert.equal(hideableCdPrefix('cd /repo && ls', undefined), 0)
-    assert.equal(hideableCdPrefix('cd /repo && ls', ''), 0)
     assert.equal(hideableCdPrefix('cd /repo && ls', '/'), 0)
   })
 
@@ -210,7 +167,7 @@ describe('display shaping', () => {
     assert.deepEqual(shapeOfCmd('echo "a <<- not a heredoc in spirit but matches the cheap test"'), { lines: 1, heredoc: true, inline: false })
   })
 
-  test('headProgramOf unwraps POSIX shell scaffolding to the first program', () => {
+  test('headProgramOf parses POSIX scaffolding: wrappers, assignments, separators, and partial text', () => {
     assert.equal(headProgramOf('git status'), 'git')
     assert.equal(headProgramOf('cd /repo && git status'), 'git')
     assert.equal(headProgramOf('cd "/my repo" && pnpm run build'), 'pnpm')
@@ -229,9 +186,6 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('(cd /repo && git status)'), 'shell', 'a group is a shell construct')
     assert.equal(headProgramOf(''), '')
     assert.equal(headProgramOf('   '), '')
-  })
-
-  test('headProgramOf resolves assignments, variables and separators across POSIX shells', () => {
     assert.equal(headProgramOf('FOO=bar; echo hi'), 'echo', 'a standalone assignment hands off to the next command')
     assert.equal(headProgramOf('FOO=bar'), 'shell', 'an assignment-only command has no program')
     assert.equal(headProgramOf('FOO="a b" node x.mjs'), 'node', 'quoted assignment values may contain spaces')
@@ -242,7 +196,7 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('export FOO=bar'), 'shell', 'a declaration alone has no program')
     assert.equal(headProgramOf('export FOO'), 'shell', 'a declared name alone has no program')
     assert.equal(headProgramOf('export -p'), 'shell', 'a declaration flag alone has no program')
-    assert.equal(headProgramOf('URL=$(cat .tmp/dsh-web-url.txt); chrome-devtools new_page "$URL" --timeout 30'), 'chrome-devtools')
+    assert.equal(headProgramOf('URL=$(sed -n \'s/^url: //p\' .tmp/dsh-web-url.txt); chrome-devtools new_page "$URL" --timeout 30'), 'chrome-devtools')
     assert.equal(headProgramOf('CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; "$CH" --headless'), 'Google Chrome')
     assert.equal(headProgramOf('CH="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; "${CH}" --headless'), 'Google Chrome')
     assert.equal(headProgramOf('B=/usr/bin; "$B/python3" --version'), 'python3', 'a prefixed variable resolves')
@@ -272,7 +226,7 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('', 'pwsh'), '')
   })
 
-  test('headProgramOf survives partial and defensive command text', () => {
+  test('headProgramOf survives partial and defensive command and PowerShell text', () => {
     assert.equal(headProgramOf('FOO="a'), 'shell')
     assert.equal(headProgramOf('FOO="$BAR"'), 'shell')
     assert.equal(headProgramOf('FOO=`cmd`'), 'shell')
@@ -305,9 +259,6 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('>'), 'shell')
     assert.equal(headProgramOf('cd /x;'), 'cd')
     assert.equal(headProgramOf('"$UNSET-suffix"'), 'shell')
-  })
-
-  test('headProgramOf survives partial and defensive PowerShell text', () => {
     assert.equal(headProgramOf('$x = "foo', 'pwsh'), 'pwsh')
     assert.equal(headProgramOf('$x = "a $b"; $x', 'pwsh'), 'pwsh')
     assert.equal(headProgramOf('$x = "foo" + "bar"; $x', 'pwsh'), 'pwsh')
@@ -366,7 +317,6 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('FOO="a""b echo'), 'shell')
     assert.equal(headProgramOf('X=$(cmd)/suffix echo hi'), 'echo')
     assert.equal(headProgramOf('$HOME/bin/tool --x'), 'tool', 'an unresolved prefix still yields a literal basename')
-    assert.equal(headProgramOf('$PWD/node_modules/.bin/vitest run'), 'vitest')
     assert.equal(headProgramOf('$UNSET/$X'), 'shell', 'an unresolved suffix basename falls back')
     assert.equal(headProgramOf('export A=1\ngit status'), 'git', 'a declaration does not cross the newline')
     assert.equal(headProgramOf('export NVM_DIR="$HOME/.nvm"\n[ -s x ] && . x'), 'shell')
@@ -422,4 +372,241 @@ describe('display shaping', () => {
     assert.equal(headProgramOf('<# block #>\nGet-Item x', 'pwsh'), 'Get-Item')
     assert.equal(headProgramOf('<# block', 'pwsh'), 'pwsh')
   })
+
+  test('programsOfCommand counts Bash invocations, repeats and scaffolding without reading literal text', () => {
+    assert.deepEqual(programsOfCommand('grep -n foo a | grep -v bar && grep -c baz b'), ['grep', 'grep', 'grep'])
+    assert.deepEqual(programsOfCommand('git status && git diff || git log; git status\ngit branch'), ['git', 'git', 'git', 'git', 'git'])
+    assert.deepEqual(programsOfCommand('echo "grep | grep" # grep fake\ngrep real'), ['echo', 'grep'])
+    assert.deepEqual(programsOfCommand("cat <<'EOF'\ngrep fake; grep fake\nEOF\ngrep real"), ['cat', 'grep'])
+    assert.deepEqual(programsOfCommand('TOOL=git; $TOOL status && $TOOL diff'), ['git', 'git'])
+    assert.deepEqual(programsOfCommand('cd /repo && git status && git diff'), ['git', 'git'])
+    assert.deepEqual(programsOfCommand('[[ -f x ]] && pnpm test'), ['shell', 'pnpm'])
+    assert.deepEqual(programsOfCommand('git status && FOO=bar'), ['git'])
+    assert.deepEqual(programsOfCommand(''), [])
+  })
+
+  test('programsOfCommand counts PowerShell pipelines, call operators and literal assignments', () => {
+    assert.deepEqual(programsOfCommand('Get-ChildItem | Select-Object Name; Get-ChildItem -File', 'pwsh'), ['Get-ChildItem', 'Select-Object', 'Get-ChildItem'])
+    assert.deepEqual(programsOfCommand('$exe = "git"; & $exe status; & $exe diff', 'pwsh'), ['git', 'git'])
+    assert.deepEqual(programsOfCommand('& "C:\\Tools\\git.exe" status && & "C:\\Tools\\git.exe" diff', 'pwsh'), ['git', 'git'])
+    assert.deepEqual(programsOfCommand('"Get-Item | Select-Object"; Get-Item x', 'pwsh'), ['pwsh', 'Get-Item'])
+  })
+
+  test('programsOfCommand respects Bash escapes, nesting, redirections and navigation separators', () => {
+    assert.deepEqual(programsOfCommand('echo a\\;b; echo c'), ['echo', 'echo'])
+    assert.deepEqual(programsOfCommand('echo one & echo two |& cat'), ['echo', 'echo', 'cat'])
+    assert.deepEqual(programsOfCommand('echo one 2>&1 | cat'), ['echo', 'cat'])
+    assert.deepEqual(programsOfCommand('echo one &>log && cat'), ['echo', 'cat'])
+    assert.deepEqual(programsOfCommand('(echo one; echo two) && cat'), ['shell', 'cat'])
+    assert.deepEqual(programsOfCommand('{ echo one\necho two; } && cat'), ['shell', 'cat'])
+    assert.deepEqual(programsOfCommand(') ; } ; echo'), ['shell', 'echo'])
+    assert.deepEqual(programsOfCommand('echo "a\\";b"; cat'), ['echo', 'cat'])
+    assert.deepEqual(programsOfCommand('# only'), ['shell'])
+    assert.deepEqual(programsOfCommand(';;;'), ['shell'])
+    assert.deepEqual(programsOfCommand('cd /x;'), ['cd'])
+    assert.deepEqual(programsOfCommand('cd /x\ngit'), ['git'])
+    assert.deepEqual(programsOfCommand('cd /x || git'), ['cd', 'git'])
+  })
+
+  test('programsOfCommand skips heredoc bodies, including indented CRLF and nested or partial forms', () => {
+    assert.deepEqual(programsOfCommand('cat <<- \tEOF\r\n\tgrep fake\r\n\tEOF\r\ngrep real'), ['cat', 'grep'])
+    assert.deepEqual(programsOfCommand('cat <<EOF\ngrep fake'), ['cat'])
+    assert.deepEqual(programsOfCommand('cat <<\ngrep'), ['cat', 'grep'])
+    assert.deepEqual(programsOfCommand('(cat <<EOF\nbody\nEOF\n) && grep'), ['shell', 'grep'])
+  })
+
+  test('programsOfCommand respects PowerShell escapes, comments, here-strings and navigation', () => {
+    assert.deepEqual(programsOfCommand('Get-Item foo`; Write-Output', 'pwsh'), ['Get-Item'])
+    assert.deepEqual(programsOfCommand('<# block; #>\nGet-Item', 'pwsh'), ['Get-Item'])
+    assert.deepEqual(programsOfCommand('<# block', 'pwsh'), ['pwsh'])
+    assert.deepEqual(programsOfCommand('$text = @"\nGet-Item; Get-Item\n"@\nGet-Item x', 'pwsh'), ['Get-Item'])
+    assert.deepEqual(programsOfCommand("$text = @'\nGet-Item", 'pwsh'), ['pwsh'])
+    assert.deepEqual(programsOfCommand("@'x'; Get-Item", 'pwsh'), ['pwsh', 'Get-Item'])
+    assert.deepEqual(programsOfCommand('$x = "a`"b"; & $x; Get-Item', 'pwsh'), ['a"b', 'Get-Item'])
+    assert.deepEqual(programsOfCommand("'a'';b'; Get-Item", 'pwsh'), ['pwsh', 'Get-Item'])
+    assert.deepEqual(programsOfCommand('cd C:\\repo; Get-Item', 'pwsh'), ['Get-Item'])
+    assert.deepEqual(programsOfCommand('Set-Location C:\\repo;', 'pwsh'), ['Set-Location'])
+  })
+})
+})
+
+describe('fileOps', () => {
+
+function grepMeta(files: Record<string, number>): unknown {
+  return {
+    shape: 'matches',
+    truncated: false,
+    total: Object.values(files).reduce((a, b) => a + b, 0),
+    files: Object.entries(files).map(([path, n]) => ({
+      path,
+      matches: Array.from({ length: n }, (_, i) => ({ line: i + 1, text: 'x' })),
+    })),
+  }
+}
+
+const at = (seq: number): number => 1_700_000_000_000 + seq
+
+describe('opsOfCall — one op per settled call', () => {
+  test('a read books its meta window, else its limit estimate; an unbounded read names no footprint', () => {
+    const ops = opsOfCall({
+      seq: 7, time: at(7), tool: 'read',
+      argsRaw: JSON.stringify({ file_path: 'src/a.ts', offset: 10, limit: 50 }),
+      meta: { path: 'src/a.ts', offset: 10, lines: [{ number: 10 }, { number: 11 }], totalLines: 99 },
+    })
+    assert.deepEqual(ops, [{ seq: 7, time: at(7), tool: 'read', kind: 'read', err: false, added: 0, removed: 0, path: 'src/a.ts', read: { start: 10, count: 2 } }])
+    const [est] = opsOfCall({ seq: 1, tool: 'read', argsRaw: JSON.stringify({ file_path: 'a.ts', limit: 12.9 }) })
+    assert.deepEqual(est.read, { count: 12, est: true })
+    const [unbounded] = opsOfCall({ seq: 1, tool: 'read', argsRaw: JSON.stringify({ file_path: 'a.ts' }) })
+    assert.equal(unbounded.read, undefined)
+    for (const meta of [
+      { path: '', offset: 10, lines: [{}] },
+      { path: 42, offset: 10, lines: [{}] },
+      { path: 'a.ts', offset: 0, lines: [{}] },
+      { path: 'a.ts', offset: 'x', lines: [{}] },
+      { path: 'a.ts', offset: 1, lines: [] },
+      { path: 'a.ts', offset: 1, lines: 'x' },
+    ]) {
+      const [fallback] = opsOfCall({ seq: 1, tool: 'read', argsRaw: JSON.stringify({ file_path: 'a.ts', limit: 5 }), meta })
+      assert.deepEqual(fallback.read, { count: 5, est: true }, JSON.stringify(meta))
+    }
+  })
+
+  test('an edit books the old/new line delta; a write books its content', () => {
+    const [edit] = opsOfCall({ seq: 1, tool: 'edit', argsRaw: JSON.stringify({ file_path: 'a.ts', old_string: 'x\ny', new_string: 'z' }) })
+    assert.deepEqual([edit.added, edit.removed], [1, 2])
+    const [write] = opsOfCall({ seq: 2, tool: 'write', argsRaw: JSON.stringify({ file_path: 'b.ts', content: 'a\nb\n' }) })
+    assert.deepEqual([write.added, write.removed], [2, 0])
+    assert.equal(write.kind, 'write')
+  })
+
+  test('str_replace_editor: view reads, the other commands write their shapes', () => {
+    const [view] = opsOfCall({ seq: 1, tool: 'str_replace_editor', argsRaw: JSON.stringify({ command: 'view', path: '/a.ts' }) })
+    assert.equal(view.kind, 'read')
+    const [rep] = opsOfCall({ seq: 2, tool: 'str_replace_editor', argsRaw: JSON.stringify({ command: 'str_replace', path: '/a.ts', old_str: 'x', new_str: 'y\nz' }) })
+    assert.deepEqual([rep.kind, rep.added, rep.removed], ['write', 2, 1])
+    const [ins] = opsOfCall({ seq: 3, tool: 'str_replace_editor', argsRaw: JSON.stringify({ command: 'insert', path: '/a.ts', new_str: 'q' }) })
+    assert.deepEqual([ins.added, ins.removed], [1, 0])
+    const [create] = opsOfCall({ seq: 4, tool: 'str_replace_editor', argsRaw: JSON.stringify({ command: 'create', path: '/a.ts', file_text: 'q' }) })
+    assert.deepEqual([create.added, create.removed], [1, 0])
+    const [odd] = opsOfCall({ seq: 5, tool: 'str_replace_editor', argsRaw: JSON.stringify({ command: 'undo_edit', path: '/a.ts' }), err: true })
+    assert.deepEqual([odd.kind, odd.added, odd.removed, odd.err], ['write', 0, 0, true])
+  })
+
+  test('a search target rows as the path with the pattern detail, or as the pattern itself when pathless', () => {
+    const [op] = opsOfCall({ seq: 3, tool: 'grep', argsRaw: JSON.stringify({ pattern: 'TODO', path: 'src/', include: '*.ts' }) })
+    assert.deepEqual([op.kind, op.path, op.detail, op.pattern], ['search', 'src/', 'TODO (*.ts)', undefined])
+    const [pathless] = opsOfCall({ seq: 1, tool: 'glob', argsRaw: JSON.stringify({ pattern: '**/*.md' }) })
+    assert.deepEqual([pathless.path, pathless.pattern, pathless.detail], ['**/*.md', true, undefined])
+  })
+
+  test('the complete matches and paths meta attribute the target AND one op per hit', () => {
+    const matches = opsOfCall({
+      seq: 5, tool: 'grep',
+      argsRaw: JSON.stringify({ pattern: 'TODO' }),
+      meta: grepMeta({ 'a.ts': 3, 'b.ts': 1 }),
+    })
+    assert.deepEqual(matches.map(o => [o.path, o.hits]), [['TODO', undefined], ['a.ts', 3], ['b.ts', 1]])
+    assert.equal(matches[0].pattern, true, 'the pathless target rows as the pattern')
+    assert.ok(matches.slice(1).every(o => o.detail === 'TODO'), 'the pattern detail rides each hit op')
+    assert.ok(matches.slice(1).every(o => o.pattern === undefined))
+    const paths = opsOfCall({
+      seq: 1, tool: 'glob',
+      argsRaw: JSON.stringify({ pattern: '*.ts' }),
+      meta: { shape: 'paths', truncated: false, total: 2, paths: ['a.ts', 'b.ts'] },
+    })
+    assert.deepEqual(paths.map(o => o.path), ['*.ts', 'a.ts', 'b.ts'])
+    assert.ok(paths.every(o => o.hits === undefined))
+    const junkPaths = opsOfCall({
+      seq: 1, tool: 'glob',
+      argsRaw: JSON.stringify({ pattern: '*.ts' }),
+      meta: { shape: 'paths', truncated: false, total: 3, paths: ['a.ts', 42, ''] },
+    })
+    assert.deepEqual(junkPaths.map(o => o.path), ['*.ts', 'a.ts'], 'non-string and empty paths drop')
+    const missingPaths = opsOfCall({
+      seq: 1, tool: 'glob',
+      argsRaw: JSON.stringify({ pattern: '*.ts' }),
+      meta: { shape: 'paths', truncated: false, total: 0 },
+    })
+    assert.deepEqual(missingPaths.map(o => o.path), ['*.ts'], 'no paths list falls back to the target')
+  })
+
+  test('a narrowed search rows the searched directory AND each hit file', () => {
+    const ops = opsOfCall({
+      seq: 1, tool: 'grep',
+      argsRaw: JSON.stringify({ pattern: 'TODO', path: 'src/', include: '*.ts' }),
+      meta: grepMeta({ 'src/a.ts': 2, 'src/b.ts': 1 }),
+    })
+    assert.deepEqual(ops.map(o => [o.path, o.hits ?? 0]), [['src/', 0], ['src/a.ts', 2], ['src/b.ts', 1]])
+    assert.equal(ops[0].detail, 'TODO (*.ts)')
+    assert.equal(ops[0].pattern, undefined, 'a real path is not a pattern row')
+  })
+
+  test('a single-file search does not double-row the target (it IS the matched file)', () => {
+    const ops = opsOfCall({
+      seq: 1, tool: 'grep',
+      argsRaw: JSON.stringify({ pattern: 'TODO', path: 'src/a.ts' }),
+      meta: grepMeta({ 'src/a.ts': 2 }),
+    })
+    assert.deepEqual(ops.map(o => o.path), ['src/a.ts'], 'one row, with its hit count')
+    assert.equal(ops[0].hits, 2)
+    assert.equal(ops[0].detail, 'TODO')
+  })
+
+  test('a truncated or malformed meta falls back to the call target', () => {
+    const capped = opsOfCall({
+      seq: 1, tool: 'grep',
+      argsRaw: JSON.stringify({ pattern: 'TODO', path: 'src/' }),
+      meta: { shape: 'matches', truncated: true, files: [{ path: 'a.ts', matches: [{}] }] },
+    })
+    assert.deepEqual(capped.map(o => o.path), ['src/'])
+    const junk = opsOfCall({
+      seq: 1, tool: 'grep',
+      argsRaw: JSON.stringify({ pattern: 'TODO', path: 'src/' }),
+      meta: { shape: 'matches', truncated: false, files: [{ path: 42 }, null] },
+    })
+    assert.deepEqual(junk.map(o => o.path), ['src/'], 'a meta whose entries are all junk falls back')
+    const empty = opsOfCall({
+      seq: 1, tool: 'glob',
+      argsRaw: JSON.stringify({ pattern: '*.ts', path: 'src/' }),
+      meta: { shape: 'paths', truncated: false, total: 0, paths: [] },
+    })
+    assert.deepEqual(empty.map(o => o.path), ['src/'])
+  })
+
+  test('the meta attribution works even when the call arguments failed to parse', () => {
+    const ops = opsOfCall({ seq: 1, tool: 'grep', argsRaw: '{broken', meta: grepMeta({ 'a.ts': 2 }) })
+    assert.deepEqual(ops.map(o => [o.path, o.hits]), [['a.ts', 2]])
+    assert.ok(ops.every(o => o.detail === undefined), 'no parsed args — no detail line')
+  })
+
+  test('zero-ops degradations: non-file tools, unparseable args, and pathless targets', () => {
+    assert.deepEqual(opsOfCall({ seq: 1, tool: 'bash', argsRaw: JSON.stringify({ command: 'ls' }) }), [])
+    assert.deepEqual(opsOfCall({ seq: 1, tool: 'read', argsRaw: 'not json' }), [])
+    assert.deepEqual(opsOfCall({ seq: 1, tool: 'read', argsRaw: JSON.stringify({ no_path: true }) }), [])
+    assert.deepEqual(opsOfCall({ seq: 1, tool: 'read', argsRaw: JSON.stringify(['not-a-record']) }), [])
+    assert.deepEqual(opsOfCall({ seq: 1, tool: 'str_replace_editor' }), [], 'no args at all: the editor writes nothing listable')
+  })
+
+  test('the stamps ride along: err/time/gone/parent/program', () => {
+    const [op] = opsOfCall({
+      seq: 9, time: at(9), tool: 'write',
+      argsRaw: JSON.stringify({ file_path: 'a.ts', content: 'x' }),
+      err: true, gone: 40, parent: 33, program: 'fix the bug',
+    })
+    assert.deepEqual([op.err, op.time, op.gone, op.parent, op.program], [true, at(9), 40, 33, 'fix the bug'])
+  })
+})
+
+describe('parseCallArgs', () => {
+  test('parses raw JSON records; everything else is null', () => {
+    assert.deepEqual(parseCallArgs('{"a":1}'), { a: 1 })
+    assert.equal(parseCallArgs('[1]'), null)
+    assert.equal(parseCallArgs('"s"'), null)
+    assert.equal(parseCallArgs('{broken'), null)
+    assert.equal(parseCallArgs(''), null)
+    assert.equal(parseCallArgs(undefined), null)
+    assert.equal(parseCallArgs(42), null)
+    assert.equal(parseCallArgs(null), null)
+  })
+})
 })

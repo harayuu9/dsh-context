@@ -1,19 +1,17 @@
-/** Block map under the composition bar: a squarified treemap of the shown step (treemap.ts builds the grouped blocks).
- * Layout is measured in px and re-run on pane drags; the hover bubble anchors INSIDE the panel, so page scroll never
- * detaches it (the stackedBar tip's trick). */
-
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react'
-import type { Assembled } from '../assemble'
+import { useRef, useState, type CSSProperties, type ReactElement } from 'react'
+import type { Assembled } from '../../shared/assemble'
 import { CAT_COLOR } from '../categories'
 import type { ViewKit } from '../viewkit'
 import { mapOf, squarify, type MapBlock, type MapCat } from '../treemap'
+import { TipBubble, tipShiftTransform, useTipShift } from './tip'
+import { useElementSize } from './useElementMetrics'
 
 export interface BrowserTreemapProps {
   view: Assembled
+  emptyLabel?: string
+  shareLabel?: string
   openCat: string | null
-  /** Incoming shared composition hover (a category key, live only). */
   hoverKey?: string | null
-  /** Present only on the live step: a block hover reports its category upward. */
   onHoverKey?: (key: string | null) => void
   onPickCat: (cat: string) => void
   onPickBlock: (cat: string, block: MapBlock) => void
@@ -30,26 +28,21 @@ export function MapIcon(): ReactElement {
   )
 }
 
-/** First-paint and jsdom canvas, replaced by the measured box on the first layout effect. */
 const FALLBACK_W = 640
 const FALLBACK_H = 240
 
 const GAP = 2
-const FRAME = 1 // the region border width, mirrored in browser.css
+const FRAME = 1
 const PAD = 2
 const HEAD = 16
-// A region smaller than this drops its header strip; its blocks fill the frame.
 const HEAD_MIN_W = 56
 const HEAD_MIN_H = 40
 const LABEL_MIN_W = 42
 const LABEL_MIN_H = 22
 const NUM_MIN_H = 36
-// Regions/blocks below this floor render nothing; the color still reads through the survivors.
 const MIN_RECT = 6
-// A block hugging the panel's top flips its bubble below the block.
 const TIP_FLIP_Y = 64
 
-/** One laid block: `sx/sy/sw/sh` style coords (region padding-box space), `px/py` the panel-coords anchor. */
 interface LaidBlock {
   b: MapBlock
   sx: number
@@ -116,43 +109,18 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
   return function BrowserTreemap(props: BrowserTreemapProps): ReactElement {
     const wrapRef = useRef<HTMLDivElement | null>(null)
     const tipRef = useRef<HTMLDivElement | null>(null)
-    const [size, setSize] = useState({ w: 0, h: 0 })
-    const [, setResizeTick] = useState(0)
     const [tipKey, setTipKey] = useState<string | null>(null)
-    const [tipShift, setTipShift] = useState(0)
+    const size = useElementSize(wrapRef, 'content')
 
     const cats = mapOf(props.view, t, catLabel)
     let total = 0
     for (const c of cats) total += c.tokens
 
-    // No-deps measure after every render (the same-value bail-out keeps it loopless); the ResizeObserver
-    // tick covers pane drags, which change no prop. jsdom lays nothing out, so the fallback canvas stands in.
-    useLayoutEffect(() => {
-      const el = wrapRef.current
-      /* v8 ignore next 1 -- the panel commits its ref before layout effects run. */
-      if (el === null) return
-      const r = el.getBoundingClientRect()
-      const w = Math.round(r.width)
-      const h = Math.round(r.height)
-      setSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }))
-    })
-    /* v8 ignore start -- jsdom has no ResizeObserver; the re-measure path is the layout effect above. */
-    useLayoutEffect(() => {
-      const el = wrapRef.current
-      if (el === null || typeof ResizeObserver !== 'function') return
-      const observer = new ResizeObserver(() => { setResizeTick(tick => tick + 1) })
-      observer.observe(el)
-      return () => { observer.disconnect() }
-    }, [])
-    /* v8 ignore stop */
+    const tree = layoutTree(cats, size.width > 0 ? size.width : FALLBACK_W, size.height > 0 ? size.height : FALLBACK_H)
 
-    const tree = layoutTree(cats, size.w > 0 ? size.w : FALLBACK_W, size.h > 0 ? size.h : FALLBACK_H)
-
-    // The hover bubble derives from the hover key, so a push removing the hovered block drops the tip
-    // instead of floating a stale one (the composition bar's invariant).
     let tip: MapTip | null = null
     if (tipKey !== null) {
-      const catHit = tree.find(lc => 'cat:' + lc.c.cat === tipKey)
+      const catHit = tree.find(lc => `cat:${lc.c.cat}` === tipKey)
       let blockHit: LaidBlock | null = null
       if (catHit === undefined) {
         for (const lc of tree) {
@@ -161,13 +129,12 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
         }
       }
       if (catHit !== undefined) {
-        // A hit exists only while the map is non-empty, so the map's token total is nonzero here.
         const pct = Math.round(catHit.c.tokens / total * 100)
         let items = 0
         for (const b of catHit.c.blocks) items += b.count
         tip = {
           head: catLabel(catHit.c.cat),
-          fig: `≈${fmt(catHit.c.tokens)} · ${pct}% ${t('overview.ofUsed')}`,
+          fig: `≈${fmt(catHit.c.tokens)} · ${pct}% ${props.shareLabel ?? t('overview.ofUsed')}`,
           note: t('browser.items', { n: items }),
           cx: catHit.x + catHit.w / 2,
           top: catHit.y,
@@ -178,7 +145,7 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
         const pct = Math.round(b.tokens / total * 100)
         tip = {
           head: b.count > 1 ? `${b.label} ×${b.count}` : b.label,
-          fig: `≈${fmt(b.tokens)} · ${pct}% ${t('overview.ofUsed')}`,
+          fig: `≈${fmt(b.tokens)} · ${pct}% ${props.shareLabel ?? t('overview.ofUsed')}`,
           cx: blockHit.px + blockHit.sw / 2,
           top: blockHit.py,
           bottom: blockHit.py + blockHit.sh,
@@ -186,29 +153,15 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
       }
     }
 
-    // Horizontal clamp, the stackedBar pattern: the px shift fires only when the bubble would overhang.
-    useLayoutEffect(() => {
-      const wrapW = wrapRef.current === null ? 0 : wrapRef.current.getBoundingClientRect().width
-      const tipW = tipRef.current === null ? 0 : tipRef.current.getBoundingClientRect().width
-      setTipShift((prev) => {
-        if (tip === null || wrapW <= 0 || tipW <= 0) return prev === 0 ? prev : 0
-        const leftOver = tipW / 2 - tip.cx
-        const rightOver = tip.cx + tipW / 2 - wrapW
-        const next = leftOver > 0 ? Math.ceil(leftOver) : rightOver > 0 ? Math.ceil(-rightOver) : 0
-        return next === prev ? prev : next
-      })
-    })
-
+    const tipShift = useTipShift(wrapRef, tipRef, tip === null ? null : { unit: 'px', value: tip.cx })
     const flip = tip !== null && tip.top < TIP_FLIP_Y
-    const shiftX = tipShift === 0
-      ? 'translateX(-50%)'
-      : `translateX(calc(-50% ${tipShift > 0 ? '+' : '-'} ${Math.abs(tipShift)}px))`
+    const shiftX = tipShiftTransform(tipShift)
     const tipStyle = tip === null
       ? { left: '0px', top: '0px' }
       : {
         left: `${Math.round(tip.cx)}px`,
         top: flip ? `${Math.round(tip.bottom + 4)}px` : `${Math.round(tip.top - 4)}px`,
-        transform: flip ? shiftX : shiftX + ' translateY(-100%)',
+        transform: flip ? shiftX : `${shiftX} translateY(-100%)`,
       }
 
     const enter = (key: string, cat: string) => (): void => {
@@ -221,16 +174,16 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
     }
 
     if (cats.length === 0) {
-      return <div className="lc-map-empty">{t('browser.mapEmpty')}</div>
+      return <div className="lc-map-empty">{props.emptyLabel ?? t('browser.mapEmpty')}</div>
     }
 
     return (
-      <div className={'lc-map' + (tip !== null ? ' lc-map-dim' : '')} ref={wrapRef} onMouseLeave={leave}>
+      <div className={`lc-map${tip !== null ? ' lc-map-dim' : ''}`} ref={wrapRef} onMouseLeave={leave}>
         {tree.map((lc) => {
           const c = lc.c
-          const frameCls = 'lc-map-cat'
-            + (props.openCat === c.cat ? ' lc-map-cat-open' : '')
-            + (props.hoverKey === c.cat ? ' lc-map-cat-on' : '')
+          const frameCls = `lc-map-cat${
+            props.openCat === c.cat ? ' lc-map-cat-open' : ''
+          }${props.hoverKey === c.cat ? ' lc-map-cat-on' : ''}`
           return (
             <div
               key={c.cat}
@@ -242,13 +195,13 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
                   <button
                     type="button"
                     className="lc-map-cat-head"
-                    onMouseEnter={enter('cat:' + c.cat, c.cat)}
-                    onFocus={enter('cat:' + c.cat, c.cat)}
+                    onMouseEnter={enter(`cat:${c.cat}`, c.cat)}
+                    onFocus={enter(`cat:${c.cat}`, c.cat)}
                     onBlur={leave}
                     onClick={() => { props.onPickCat(c.cat) }}
                   >
                     <span className="lc-map-cat-label">{catLabel(c.cat)}</span>
-                    <b>{'≈' + fmt(c.tokens)}</b>
+                    <b>{`≈${fmt(c.tokens)}`}</b>
                   </button>
                 )
                 : null}
@@ -260,14 +213,8 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
                   <button
                     key={b.key}
                     type="button"
-                    className={'lc-map-block' + (on ? ' lc-map-block-on' : '')}
-                    style={{
-                      left: lb.sx,
-                      top: lb.sy,
-                      width: lb.sw,
-                      height: lb.sh,
-                      '--lc-map-a': `${alpha}%`,
-                    } as CSSProperties}
+                    className={`lc-map-block${on ? ' lc-map-block-on' : ''}`}
+                    style={{ left: lb.sx, top: lb.sy, width: lb.sw, height: lb.sh, '--lc-map-a': `${alpha}%` } as CSSProperties}
                     onMouseEnter={enter(b.key, c.cat)}
                     onFocus={enter(b.key, c.cat)}
                     onBlur={leave}
@@ -277,31 +224,25 @@ export function makeBrowserTreemap(kit: ViewKit): (props: BrowserTreemapProps) =
                       ? (
                         <span className="lc-map-label">
                           {b.label}
-                          {b.count > 1 ? <em>{'×' + String(b.count)}</em> : null}
+                          {b.count > 1 ? <em>{`×${String(b.count)}`}</em> : null}
                         </span>
                       )
                       : null}
-                    {lb.sw >= LABEL_MIN_W && lb.sh >= NUM_MIN_H ? <span className="lc-map-num">{'≈' + fmt(b.tokens)}</span> : null}
+                    {lb.sw >= LABEL_MIN_W && lb.sh >= NUM_MIN_H ? <span className="lc-map-num">{`≈${fmt(b.tokens)}`}</span> : null}
                   </button>
                 )
               })}
             </div>
           )
         })}
-        <div
-          ref={tipRef}
-          className={'lc-tip lc-map-tip' + (tip !== null ? ' lc-map-tip-on' : '')}
-          role={tip === null ? undefined : 'tooltip'}
+        <TipBubble
+          content={{ head: tip?.head, figure: tip?.fig, note: tip?.note }}
+          tipRef={tipRef}
+          className="lc-tip lc-map-tip"
+          onClass="lc-map-tip-on"
+          shown={tip !== null}
           style={tipStyle}
-        >
-          {tip === null ? null : (
-            <>
-              <b className="lc-bar-tip-head">{tip.head}</b>
-              <span className="lc-bar-tip-fig">{tip.fig}</span>
-              {tip.note !== undefined ? <span className="lc-bar-tip-note">{tip.note}</span> : null}
-            </>
-          )}
-        </div>
+        />
       </div>
     )
   }

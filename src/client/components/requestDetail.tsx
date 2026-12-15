@@ -1,8 +1,10 @@
+import { formLabelOf } from '../labels'
 import { memo, type ComponentType, type MouseEvent, type ReactElement, type ReactNode } from 'react'
 import type { ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
+import { plausibleTpsOf } from '../../shared/tps'
 import { partsOf, CATS } from '../categories'
 import { cacheHitPercent } from '../format'
-import type { StepBrief } from '../brief'
+import type { StepBrief } from '../../shared/brief'
 import { blockSummaryOf, callNamesOf, callSummaryOf } from '../callSummary'
 import type { ConversationNodeLike } from '../services'
 import type { StackedBarProps, LegendProps } from './stackedBar'
@@ -10,18 +12,12 @@ import type { ViewKit } from '../viewkit'
 
 export interface RequestDetailProps {
   request: RequestRecord | null
-  /** The previous record (null on the first bar); its PRESENCE switches the panel to the signed delta. */
   prev?: RequestRecord | null
   marker?: ContextEventRecord | null
-  /** Step identity (see brief.ts); null renders the empty reserved lane. */
   brief?: StepBrief | null
-  /** Snapshot join for call-argument enrichment; absent join = names only, never an error. */
   convOf?: (seq: number) => ConversationNodeLike | undefined
-  /** Per-turn step totals; absent = a 1-step turn. */
   stepsOf?: (turn: number | undefined) => number
-  /** Reveal a brief row's node in the browser; absent = rows render inert. */
   onLocate?: (node: SurfaceNode, isResponse: boolean) => void
-  /** Category hover shared with the overview/browser; chips report hovers back, the bar never does. */
   hoverKey?: string | null
   onHoverKey?: (key: string | null) => void
 }
@@ -31,9 +27,8 @@ export function makeRequestDetail(
   StackedBar: (props: StackedBarProps) => ReactElement,
   Legend: (props: LegendProps) => ReactElement,
 ): ComponentType<RequestDetailProps> {
-  const { t, fmt, fmtTime, eventLabel, eventAt } = kit
+  const { t, fmt, fmtDuration, fmtTime, eventLabel, eventAt } = kit
 
-  /** The tag carries the styled bubble, the content span the native title — the two never stack. */
   function BriefRow(props: {
     tag: string
     tagTip: string
@@ -62,7 +57,6 @@ export function makeRequestDetail(
     )
   }
 
-  /** A hostile `cat` degrades into the user tail — a plain text row, never a throw. */
   function chipParts(n: SurfaceNode, conv: ConversationNodeLike | undefined): { tag: string | null; text: string } {
     if (n.cat === 'tool') {
       const summary = callSummaryOf(conv)
@@ -70,58 +64,47 @@ export function makeRequestDetail(
       return { tag: null, text: summary ?? t('node.toolResult') }
     }
     if (n.cat === 'skill') {
-      // A load/invocation tags its NAME, the catalog digest its form label; a text-less row previews the call summary.
       return {
-        tag: n.skill !== undefined ? t('node.skillTag', { name: n.skill }) : t('form.' + (n.form ?? 'context')),
+        tag: n.skill !== undefined ? t('node.skillTag', { name: n.skill }) : formLabelOf(t, n.form),
         text: n.text ?? callSummaryOf(conv) ?? '',
       }
     }
     if (n.cat === 'assistant') {
-      // The fold keeps `calls` only for TEXT-LESS replies; a reply with both recovers its breadcrumb via the join.
       const names = n.calls !== undefined && n.calls.length > 0 ? n.calls : callNamesOf(conv)
       const own = n.text !== undefined && n.text !== '' ? n.text : blockSummaryOf(conv) ?? ''
-      return {
-        tag: names.length > 0 ? names.join(' › ') : null,
-        text: own !== '' ? own : (names.length > 0 ? '' : t('node.empty')),
-      }
+      return { tag: names.length > 0 ? names.join(' › ') : null, text: own !== '' ? own : (names.length > 0 ? '' : t('node.empty')) }
     }
     if (n.cat === 'inject') {
       const text = n.text !== undefined && n.text !== ''
         ? (n.form === 'snapshot' ? t('node.snapshot') + n.text : n.text)
         : ''
-      return { tag: t('form.' + (n.form ?? 'context')), text }
+      return { tag: formLabelOf(t, n.form), text }
     }
     const imgs = n.imgs ?? 0
-    return {
-      tag: imgs > 0 ? t('attach.image') + (imgs > 1 ? ' ×' + String(imgs) : '') : null,
-      text: n.text ?? '',
-    }
+    return { tag: imgs > 0 ? t('attach.image') + (imgs > 1 ? ` ×${String(imgs)}` : '') : null, text: n.text ?? '' }
   }
 
   function factTitle(tag: string | null, text: string): string {
-    return tag !== null ? (text !== '' ? tag + ' · ' + text : tag) : text
+    return tag !== null ? (text !== '' ? `${tag} · ${text}` : tag) : text
   }
 
-  /** Always renders a fixed three-row lane so scrubbing the chart never changes the panel's height. */
   function BriefSection(props: {
     brief: StepBrief | null | undefined
     convOf?: (seq: number) => ConversationNodeLike | undefined
     onLocate?: (node: SurfaceNode, isResponse: boolean) => void
   }): ReactElement {
     const { opener, inputs, response } = props.brief ?? { inputs: [] }
-    const convOf = props.convOf ?? (() => undefined)
-    const hint = props.onLocate !== undefined ? ' — ' + t('brief.locate') : ''
-    // Chip click locates its own node; stopPropagation keeps the row's locate from also firing.
+    const convOf = props.convOf ?? (() => {})
+    const hint = props.onLocate !== undefined ? ` — ${t('brief.locate')}` : ''
     const locateChip = props.onLocate === undefined ? undefined : (n: SurfaceNode) =>
       (e?: MouseEvent) => { e?.stopPropagation(); props.onLocate?.(n, false) }
     const MAX_CHIPS = 3
-    /** Reply chip is grown and inert; the row button locates it. */
     const nodeChip = (n: SurfaceNode, onClick?: (e?: MouseEvent) => void, grow = false): ReactElement => {
       const { tag, text } = chipParts(n, convOf(n.seq))
       return (
         <span
           key={n.seq}
-          className={'lc-brief-chip' + (grow ? ' lc-brief-chip-grow' : '') + (onClick !== undefined ? ' lc-brief-chip-link hover:bg-(--dsw-alias-interactive-bg-hover)' : '')}
+          className={`lc-brief-chip${grow ? ' lc-brief-chip-grow' : ''}${onClick !== undefined ? ' lc-brief-chip-link hover:bg-(--dsw-alias-interactive-bg-hover)' : ''}`}
           title={factTitle(tag, text) + hint}
           onClick={onClick}
         >
@@ -161,25 +144,22 @@ export function makeRequestDetail(
     )
   }
 
-  // Memoized at the factory level: the parent hands reference-stable props across hover/select renders (see contextView),
-  // so the panel skips reconciliation when the active bar did not move.
-  return memo(function RequestDetail(props: RequestDetailProps): ReactElement | null {
-    // The memo must not block a locale switch: the tick re-renders on it even when the props are reference-stable.
+  return memo((props: RequestDetailProps): ReactElement | null => {
     kit.useLocaleTick()
     const req = props.request
     if (!req) return null
+    const tps = plausibleTpsOf(req.tps)
+    const activeMs = req.activeMs
     const isTurn = req.stepCount !== undefined && req.stepCount > 1
     const head = isTurn
       ? t('detail.turn', {
         t: req.turn ?? 0,
-        /** v8 ignore next -- isTurn already guarantees stepCount !== undefined; the fallback is defensive. */
+        /* v8 ignore next */
         n: req.stepCount ?? 0,
       })
       : t('detail.step', { t: req.turn ?? 0, s: req.step ?? 0, n: props.stepsOf?.(req.turn) ?? 1 })
-    // A boundary-event bar also shows WHERE it happened: the gap between the requests before and after.
     const marker = props.marker ?? null
     const markerAt = marker !== null ? eventAt(marker) : null
-    // Delta mode: per-category signed change vs the previous record; provider usage chips drop out (per-request figures).
     const delta = props.prev !== undefined
     const prev = props.prev ?? null
     const deltas = CATS.map(c => delta ? (req[c.key] || 0) - (prev !== null ? prev[c.key] || 0 : 0) : 0)
@@ -190,23 +170,20 @@ export function makeRequestDetail(
     const parts = delta
       ? CATS.map((c, i) => ({ key: c.key, color: c.color, value: Math.abs(deltas[i]) }))
       : partsOf(req)
-    // Delta chips print the signed change; the bar's own parts keep only magnitudes.
     const legendParts = delta ? parts.map((p, i) => ({ ...p, raw: deltas[i] })) : parts
     return (
       <div className="lc-detail">
         <div className="lc-detail-head">
           <b>{head}</b>
           {marker !== null && markerAt !== null
-            ? <span className="lc-detail-marker" title={eventLabel(marker)}>{'✂ ' + markerAt}</span>
+            ? <span className="lc-detail-marker" title={eventLabel(marker)}>{`✂ ${markerAt}`}</span>
             : null}
           {isTurn ? <span className="lc-detail-tag">{t('detail.lastStep')}</span> : null}
           {delta ? <span className="lc-detail-tag">{t('gran.delta')}</span> : null}
           <span className="lc-detail-time">{fmtTime(req.time)}</span>
-          {/* One neutral pill per provider figure; the cache pill drops out on hosts that don't fold `cacheRead`.
-              The chips share a row of their own (`flex-basis: 100%`) so the header height stays constant. */}
           <span className="lc-detail-metrics">
             {delta ? (
-              <span className={'lc-detail-metric' + (net > 0 ? ' lc-detail-metric-up' : net < 0 ? ' lc-detail-metric-down' : '')}>
+              <span className={`lc-detail-metric${net > 0 ? ' lc-detail-metric-up' : net < 0 ? ' lc-detail-metric-down' : ''}`}>
                 {t('tip.delta', { n: (net > 0 ? '+' : '') + fmt(net) })}
               </span>
             ) : null}
@@ -218,6 +195,12 @@ export function makeRequestDetail(
               : null}
             {!delta && req.prompt !== undefined && req.cacheRead !== undefined
               ? <span className="lc-detail-metric">{t('detail.cache', { n: cacheHitPercent(req.cacheRead, req.prompt) ?? '—' })}</span>
+              : null}
+            {!delta && tps !== null
+              ? <span className="lc-detail-metric" title={t('detail.tpsTip')}>{t('detail.tps', { n: tps.toFixed(1) })}</span>
+              : null}
+            {!delta && !isTurn && activeMs !== undefined && activeMs > 0
+              ? <span className="lc-detail-metric" title={t('detail.durationTip')}>{t('tip.duration', { n: fmtDuration(activeMs) })}</span>
               : null}
           </span>
         </div>

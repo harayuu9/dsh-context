@@ -1,65 +1,76 @@
-// The version-check itself (dev skip, not-newer, registry failure, late result) is covered once in
-// tests/client/latestVersion.spec.ts.
-
 import { createElement as h } from 'react'
 import assert from 'node:assert/strict'
-import { afterEach, describe, test, vi } from 'vitest'
-import type { makeUpdatePill as makeUpdatePillFn } from '../../../src/client/components/updatePill'
-import { flush, makeKit, mount, query, queryAll } from '../helpers/kit'
+import { afterEach, beforeEach, describe, test, vi } from 'vitest'
+import { assertElementCount, assertElementText, flush, makeKit, mount, query } from '../helpers/kit'
+import { asClientCtx, TestClientCtx } from '../helpers/harness'
+import { stubVersion } from './versionHarness'
 
-/** `resetModules` clears the baked version define and the fetch TTL cache; `version` stands in for the
- *  tsdown define. */
-async function loadUpdatePill(version: string, active: 'en' | 'zh' = 'en'): Promise<ReturnType<typeof makeUpdatePillFn>> {
-  vi.resetModules()
-  ;(globalThis as Record<string, unknown>).__DSH_CTX_VERSION__ = version
-  await import('../../../src/client/latestVersion')
-  const mod = await import('../../../src/client/components/updatePill')
-  return mod.makeUpdatePill(makeKit(active))
+;(globalThis as Record<string, unknown>).__DSH_CTX_VERSION__ = '1.0.0'
+const { resetVersionSource } = await import('../../../src/client/versionSource')
+const { makeUpdatePill } = await import('../../../src/client/components/updatePill')
+
+const UpdatePill = makeUpdatePill(makeKit(), asClientCtx(new TestClientCtx()))
+
+function fireClick(el: HTMLElement): void {
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
 }
 
-function stubRegistry(): void {
-  vi.stubGlobal('fetch', async () => ({ ok: true, json: async () => ({ version: '1.1.0' }) }))
-}
+beforeEach(() => {
+  resetVersionSource()
+})
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  resetVersionSource()
   delete (globalThis as Record<string, unknown>).__DSH_CTX_VERSION__
 })
 
 describe('UpdatePill', () => {
-  test('a newer version paints the capsule linking the release notes', async () => {
-    stubRegistry()
-    const UpdatePill = await loadUpdatePill('1.0.0')
-    const m = await mount(h(UpdatePill, {}))
+  test('a newer version paints the capsule jumping to the Plugins page', async () => {
+    const fetchMock = stubVersion('1.1.0')
+    const opened: string[] = []
+    const nav = new TestClientCtx({ services: { pluginNavigation: { openBundle: (name: string) => { opened.push(name) } } } })
+    const Pill = makeUpdatePill(makeKit(), asClientCtx(nav))
+    const m = await mount(h(Pill, {}))
     await flush()
+    assert.equal(fetchMock.mock.calls.length, 1)
+    assert.equal(String(fetchMock.mock.calls[0]?.[0]), 'api/dsh-context/version')
+    assert.deepEqual(JSON.parse((fetchMock.mock.calls[0]?.[1] as { body: string }).body), {})
     const pill = query(m.container, '.lc-ov-update')
     assert.equal(pill.getAttribute('href'), 'https://github.com/bowenliang123/dsh-context/releases/latest')
     assert.equal(pill.getAttribute('target'), '_blank')
     assert.equal(pill.getAttribute('rel'), 'noreferrer')
-    assert.equal(query(pill, '.lc-ov-update-label').textContent, 'Update')
-    assert.equal(query(pill, '.lc-ov-update-version').textContent, '↑ v1.1.0')
-    assert.equal(pill.getAttribute('data-lc-tip'), 'Update v1.1.0 is available — click for the release notes')
+    assertElementText(pill, '.lc-ov-update-label', 'Update')
+    assertElementText(pill, '.lc-ov-update-version', '↑ v1.1.0')
+    assert.equal(pill.getAttribute('data-lc-tip'), 'Update v1.1.0 is available — click to update on the Plugins page')
     assert.equal(pill.getAttribute('data-lc-tip-side'), 'bottom')
     assert.equal(pill.getAttribute('aria-label'), pill.getAttribute('data-lc-tip'))
+    let prevented: boolean | null = null
+    m.container.addEventListener('click', (event) => { prevented = (event as MouseEvent).defaultPrevented })
+    fireClick(pill)
+    assert.deepEqual(opened, ['dsh-context'], 'the pill jumps through the Plugins panel navigator')
+    assert.equal(prevented, true, 'the GitHub release-notes link stays unpainted')
     await m.unmount()
   })
 
-  test('the Chinese dictionary rides the same capsule', async () => {
-    stubRegistry()
-    const UpdatePill = await loadUpdatePill('1.0.0', 'zh')
-    const m = await mount(h(UpdatePill, {}))
+  test('without the Plugins navigator the capsule falls back to the release notes', async () => {
+    stubVersion('1.1.0')
+    const Pill = makeUpdatePill(makeKit(), asClientCtx(new TestClientCtx()))
+    const m = await mount(h(Pill, {}))
     await flush()
-    assert.equal(query(m.container, '.lc-ov-update-label').textContent, '新版本')
-    assert.equal(query(m.container, '.lc-ov-update-version').textContent, '↑ v1.1.0')
+    const pill = query(m.container, '.lc-ov-update')
+    let prevented: boolean | null = null
+    m.container.addEventListener('click', (event) => { prevented = (event as MouseEvent).defaultPrevented })
+    fireClick(pill)
+    assert.equal(prevented, false, 'the release-notes link keeps its default action')
     await m.unmount()
   })
 
   test('the build being current leaves the head unpainted', async () => {
-    stubRegistry()
-    const UpdatePill = await loadUpdatePill('1.1.0')
+    stubVersion('1.0.0')
     const m = await mount(h(UpdatePill, {}))
     await flush()
-    assert.equal(queryAll(m.container, '.lc-ov-update').length, 0)
+    assertElementCount(m.container, '.lc-ov-update', 0)
     await m.unmount()
   })
 })

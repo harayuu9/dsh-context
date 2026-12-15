@@ -1,13 +1,11 @@
-// The supported dsh baseline matrix: per-line tag, vendored cordis, and seam faces, probed by the always-on lanes
-// and by the per-tag `compat` project that boots the BUILT plugin on real sources.
+type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.2-rc.1' | 'v0.3.0-rc.2'
 
-/** Must stay in lockstep with the BASELINES entries below. */
-export type BaselineId = 'v0.2.0-rc.2' | 'v0.2.1-rc.2' | 'v0.2.1-rc.3'
-
-export interface ClientSeam {
+interface ClientSeam {
   imageFaceMethod: string
-  markdownChrome: string
-  /** The primitives JsonTree faces the rich-text JSON body rides (the expander DOM, the expanded-row class locals, the labels contract). */
+  markdownChrome: {
+    file: string
+    needle: string
+  }
   jsonTree: {
     file: string
     needles: readonly string[]
@@ -20,25 +18,21 @@ export interface ClientSeam {
     clientRpcNeedle: string
     registryFile: string
     registryNeedle: string
+    fallbackStateOfNeedle: string
+    awaitableRegister: boolean
   }
-  /** The session-jump seam: `uiWorkspace.openSession`; the sessions service's `open(id)` was retired by the 0.1.6
-   * refactor and is probed absent. */
   sessionNav: {
     workspaceFile: string
     workspaceNeedle: string
     sessionsFile: string
     sessionsOpen: boolean
   }
-  /** The subagent history-address resolver (issue #193): the sessions service's direct-parent resolver, plus the
-   * listed-summary fallback that exists only on the `0.2.1` line. */
   subagentAddress: {
     file: string
     needle: string
     summaryFallback: boolean
     summaryNeedle: string
   }
-  /** The Plugins-panel navigator the settings jump rides: `pluginNavigation.openBundle` (the panel's own verb, never a DOM
-   * walk), plus the `0.2.1` contributed-tab machinery whose remembered selection it resets. */
   pluginsNav: {
     file: string
     needle: string
@@ -48,24 +42,17 @@ export interface ClientSeam {
     tabsSlotFile: string
     tabsSlotNeedle: string
   }
-  /** The command panel's coloring seam: the primitives' lazy shiki highlighter, the boot grammar that colors a shell
-   *  command's first render, and the token sheet its `--shiki-*` runs resolve against. */
   codeHighlight: readonly { file: string; needle: string; what: string }[]
-  /** The first-level panel seam: the layout's keyed `main` slot and the sidebar's `sidebar.panellist` list, addressed by one shared id. */
   insightPage: {
     panellistFile: string
     panellistNeedle: string
     mainFile: string
     mainNeedle: string
   }
-  /** The second-mount guard's slot-ledger read: the `slots` service's raw `entries` view, probed on the SERVICE carrying the call (the
-   * facade can drop it independently). */
   ledger: {
     file: string
     needle: string
   }
-  /** The tab seam: tab-type registry, keyed body + chip-title seats, `openResource` face, guide-entry contract; registration rides an
-   * OPTIONAL deferred inject. */
   sidebar: {
     serviceFile: string
     serviceNeedle: string
@@ -86,25 +73,16 @@ export interface ClientSeam {
 export interface Baseline {
   id: BaselineId
   tag: string
-  /** The dsh release version the tag names; the admission gate's runtime version. */
   version: string
   cordis: string
-  /** The `dsh-session` release this line vendors; the staged sources import runtime values from it, so the driver resolves to the tag's
-   * own generation. */
   session: string
-  /** The fold's switched families; the matrix reads fold.ts `case` labels and asserts each is declared here, so a new fold case fails
-   * loudly. */
   foldEventTypes: readonly string[]
   client: ClientSeam
-  /** The step-boundary identity seam: the agent-loop file dispatching `agent/pre-step`, plus a plugin proving the `prepend` listener
-   * option. */
   stepGuard: {
     loopFile: string
     loopNeedles: readonly string[]
     prependProofFile: string
   }
-  /** The V4+ Config-form settings surface: forms derive from each entry's Config schema, `settings.register` is probed absent, browser
-   * half rides `configForms`. */
   settings: {
     serviceFile: string
     register: boolean
@@ -114,23 +92,24 @@ export interface Baseline {
     transportFile: string
     transportPresent: boolean
   }
-  /** The balance seam: the settings row read off the redacted Config-form `describe()` projection (stock ids fallback); the retired
-   * `get(ns)` read is probed absent. */
   balance: {
     settingsFile: string
     settingsGetNeedle: string
     settingsGetPresent: boolean
-    settingsDescribeNeedle: string | undefined
+    settingsDescribeNeedle: string
     settingsRedactNeedle: string
-    /** The provider directory: the route key's own settings id, whatever the entry is called. */
     providerDirectory: { file: string; needle: string }
-    /** The DeepSeek stock entry ids — the fold's fallback when the provider directory answers nothing; the
-     * set grows with the line. */
     stockIds: { file: string; ids: readonly string[] }
     providerFiles: readonly { file: string; needles: readonly string[] }[]
+    account: {
+      serviceFile: string
+      serviceNeedle: string
+      providerFile: string
+      providerNeedle: string
+      bundleFile: string
+      bundleNeedle: string
+    }
   }
-  /** The prompt injection seam: the ordered-section face + order anchors, and the loader's volatile-only commit so
-   * edits apply next step. */
   prompt: {
     serviceFile: string
     sectionNeedle: string
@@ -138,16 +117,38 @@ export interface Baseline {
     loaderVolatileFile: string
     loaderVolatileNeedle: string
   }
-  /** The sliced cold fold's optional faces: `sessionProjections.restore`/`hydrate`, `sessions.prepare`, and
-   * `sessionProjectionCache.write`; any absence keeps the single-shot `coldSnapshot` path. */
   backfillFold: {
     registryFile: string
-    storeFile: string
     cacheFile: string
+    sliced: 'viewCheckpoint' | 'data'
   }
+  driver: 'legacy' | 'data'
+  driverDeps?: Record<string, string>
 }
 
-function baseline(id: BaselineId, tag: string, session: string, line: { cordis?: string; stockIds?: readonly string[]; extraFoldEvents?: readonly string[] } = {}): Baseline {
+const DEFAULT_PLATFORM_MODULES = [
+  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis',
+  '@deepseek-ai/dsh-client-store',
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-dockkit',
+] as const
+
+function baseline(id: BaselineId, tag: string, session: string, line: {
+  cordis?: string
+  stockIds?: readonly string[]
+  extraFoldEvents?: readonly string[]
+  platformModules?: readonly string[]
+  primitivesRoot?: string
+  stateOfNeedle?: string
+  fallbackStateOfNeedle?: string
+  awaitableRegister?: boolean
+  backfillFold?: Baseline['backfillFold']
+  driver?: Baseline['driver']
+  driverDeps?: Baseline['driverDeps']
+  account?: Partial<Pick<Baseline['balance']['account'], 'serviceFile' | 'serviceNeedle' | 'providerFile' | 'providerNeedle' | 'bundleNeedle'>>
+} = {}): Baseline {
+  const primitives = line.primitivesRoot ?? 'packages/client/ui-primitives/src'
   return {
     id,
     tag,
@@ -159,30 +160,28 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
       'user/message', 'developer/message', 'tool/call', 'tool/result', 'assistant/message', 'assistant/attempt',
       'tool/ptc-dispatch', 'tool/ptc-dispatch-start',
       'plan/mode', 'compaction/summary', 'compaction/prune', 'system/message',
+      'subagent/catalog', 'team/member', 'team/task',
+      'goal/change', 'todo/write',
       'approval/asked', 'approval/decided', 'session/end-seed',
       ...(line.extraFoldEvents ?? []),
     ],
     client: {
       imageFaceMethod: 'imageUrl',
-      markdownChrome: 'labels',
+      markdownChrome: { file: `${primitives}/markdown/MarkdownText.tsx`, needle: 'labels' },
       jsonTree: {
-        file: 'packages/client/ui-primitives/src/JsonTree.tsx',
+        file: `${primitives}/JsonTree.tsx`,
         needles: ['data-json-expander', 'aria-expanded', 'css.summary', 'css.preview', 'css.punctuation', 'expandTopLevel', 'copyButtonTitle'],
       },
-      platformModules: [
-        'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis',
-        '@deepseek-ai/dsh-client-store',
-        '@deepseek-ai/dsh-client-ui-slots',
-        '@deepseek-ai/dsh-client-ui-primitives',
-        '@deepseek-ai/dsh-client-ui-dockkit',
-      ],
+      platformModules: line.platformModules ?? DEFAULT_PLATFORM_MODULES,
       detailChannel: {
         hostRpcFile: 'packages/client/connection/src/rpc.ts',
         hostRpcNeedle: 'HostConnectionRpc',
         clientRpcFile: 'packages/client/connection/src/client/rpc.ts',
         clientRpcNeedle: 'call(channel, endpoint, payload',
         registryFile: 'packages/session/session-projection/src/index.ts',
-        registryNeedle: 'stateOf<',
+        registryNeedle: line.stateOfNeedle ?? 'stateOf<',
+        fallbackStateOfNeedle: line.fallbackStateOfNeedle ?? 'stateOf<',
+        awaitableRegister: line.awaitableRegister ?? false,
       },
       sidebar: {
         serviceFile: 'packages/client/ui-sidebar-right/src/client/index.ts',
@@ -190,13 +189,11 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
         slotFile: 'packages/client/ui-sidebar-right/src/client/contract/slots.ts',
         slotNeedle: 'sidebar.right.pane.tab',
         titleSlotNeedle: 'sidebar.right.pane.tab.title',
-        nav: {
-          file: 'packages/client/ui-sidebar-right/src/client/service.ts',
-          needle: 'openResource(address',
-        },
+        nav: { file: 'packages/client/ui-sidebar-right/src/client/service.ts', needle: 'openResource(address' },
         guideEntry: {
           file: 'packages/client/ui-sidebar-right/src/client/tab-registry.ts',
           fields: [
+            'readonly id: string',
             'readonly order: number',
             'readonly title: () => string',
             'readonly description?: () => string',
@@ -211,9 +208,9 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
         sessionsOpen: false,
       },
       codeHighlight: [
-        { file: 'packages/client/ui-primitives/src/code-highlighting.ts', needle: 'useCodeHighlighter', what: 'the highlighter hook the panel binds' },
-        { file: 'packages/client/ui-primitives/src/markdown/highlight.ts', needle: "lang: 'shellscript'", what: 'the shell grammar is pre-tokenized at boot' },
-        { file: 'packages/client/ui-primitives/src/markdown/highlight.ts', needle: '@shikijs/langs/powershell', what: 'the pwsh grammar loads through the lazy table' },
+        { file: `${primitives}/code-highlighting.ts`, needle: 'useCodeHighlighter', what: 'the highlighter hook the panel binds' },
+        { file: `${primitives}/markdown/highlight.ts`, needle: "lang: 'shellscript'", what: 'the shell grammar is pre-tokenized at boot' },
+        { file: `${primitives}/markdown/highlight.ts`, needle: '@shikijs/langs/powershell', what: 'the pwsh grammar loads through the lazy table' },
         { file: 'packages/client/ui-theme/src/styles/shiki.css', needle: 'shiki-token-function', what: 'the token sheet the runs resolve against' },
       ],
       subagentAddress: {
@@ -237,11 +234,7 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
         mainFile: 'packages/client/ui-layout/src/client/index.ts',
         mainNeedle: "'main': { kind: 'keyed'",
       },
-      ledger: {
-        file: 'packages/client/ui-renderer/src/client/registry.ts',
-        // Truncated before the parameter list: the probe greps tag sources as basic regexes, where `(` and `[` open groups/classes.
-        needle: 'entries(key: keyof SlotMap',
-      },
+      ledger: { file: 'packages/client/ui-renderer/src/client/registry.ts', needle: 'entries(key: keyof SlotMap' },
     },
     settings: {
       serviceFile: 'packages/settings/settings/src/index.ts',
@@ -258,28 +251,24 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
       settingsGetPresent: false,
       settingsDescribeNeedle: 'describe(options?: SettingsDescribeOptions)',
       settingsRedactNeedle: 'redactSecrets?: boolean',
-      providerDirectory: {
-        file: 'packages/llm/llm/src/index.ts',
-        needle: 'listConfigurableProviders(): LlmConfigurableProvider',
-      },
-      stockIds: {
-        file: 'packages/bundle/base/cordis.patch.yml',
-        ids: line.stockIds ?? ['llm-deepseek', 'web-search-deepseek'],
-      },
+      providerDirectory: { file: 'packages/llm/llm/src/index.ts', needle: 'listConfigurableProviders(): LlmConfigurableProvider' },
+      stockIds: { file: 'packages/bundle/base/cordis.patch.yml', ids: line.stockIds ?? ['llm-deepseek', 'web-search-deepseek'] },
       providerFiles: [
-        {
-          file: 'packages/llm/llm-deepseek-api-key/src/index.ts',
-          needles: ["const PROVIDER = 'deepseek-official'"],
-        },
+        { file: 'packages/llm/llm-deepseek-api-key/src/index.ts', needles: ["const PROVIDER = 'deepseek-official'"] },
         {
           file: 'packages/llm/llm-deepseek-api-key/src/config.ts',
           needles: ["apiKeyEnv: z.string().role('credential-ref').default('DEEPSEEK_API_KEY').volatile()"],
         },
-        {
-          file: 'packages/llm/llm-deepseek/src/config.ts',
-          needles: ['baseURL: z.string().volatile()'],
-        },
+        { file: 'packages/llm/llm-deepseek/src/config.ts', needles: ['baseURL: z.string().volatile()'] },
       ],
+      account: {
+        serviceFile: line.account?.serviceFile ?? 'packages/credentials/deepseek-account/src/index.ts',
+        serviceNeedle: line.account?.serviceNeedle ?? 'abstract getBalance(client: AccountClientMetadata)',
+        providerFile: line.account?.providerFile ?? 'packages/credentials/deepseek-account-platform/src/index.ts',
+        providerNeedle: line.account?.providerNeedle ?? 'getBalance(client: AccountClientMetadata)',
+        bundleFile: 'packages/bundle/base/cordis.patch.yml',
+        bundleNeedle: line.account?.bundleNeedle ?? "'@deepseek-ai/dsh-deepseek-account-platform'",
+      },
     },
     stepGuard: {
       loopFile: 'packages/core/agent-loop/src/agent.ts',
@@ -293,30 +282,54 @@ function baseline(id: BaselineId, tag: string, session: string, line: { cordis?:
       loaderVolatileFile: 'vendor/loader/src/config/entry.ts',
       loaderVolatileNeedle: 'updateVolatile(ref, source)',
     },
-    backfillFold: {
+    backfillFold: line.backfillFold ?? {
       registryFile: 'packages/session/session-projection/src/index.ts',
-      storeFile: 'packages/core/session/src/index.ts',
       cacheFile: 'packages/session/session-projection-cache/src/index.ts',
+      sliced: 'viewCheckpoint',
     },
+    driver: line.driver ?? 'legacy',
+    ...(line.driverDeps === undefined ? {} : { driverDeps: line.driverDeps }),
   }
 }
 
+const line021Seams = {
+  stockIds: ['llm-deepseek', 'web-search-deepseek', 'web-deepseek-api'],
+  platformModules: [...DEFAULT_PLATFORM_MODULES, 'zod', '@tanstack/react-virtual'],
+  extraFoldEvents: ['job/registered', 'job/settled'],
+}
+
+const line022Seams = {
+  cordis: '4.1.0',
+  ...line021Seams,
+  stateOfNeedle: 'stateOf(session: Session): S',
+  fallbackStateOfNeedle: 'stateOf(session: Session, key: string): unknown',
+  awaitableRegister: true,
+}
+
 export const BASELINES: readonly Baseline[] = [
-  // The oldest supported line, V4: the floor because its npm dependency closure is complete (docs/compatibility.md
-  // §1); every seam below is spelled at this tag, and cordis stays 4.0.4.
   baseline('v0.2.0-rc.2', 'dsh-v0.2.0-rc.2', '0.2.0-rc.2'),
-  // Two facts differ from 0.2.0: cordis 4.0.5, and the `web-deepseek-api` stock entry the balance fold falls back to.
-  // The durable job events (`job/registered` / `job/settled`) exist only on this line — the command log degrades to
-  // envelope-derived timing without them.
-  baseline('v0.2.1-rc.2', 'dsh-v0.2.1-rc.2', '0.2.1-rc.2', {
-    cordis: '4.0.5',
-    stockIds: ['llm-deepseek', 'web-search-deepseek', 'web-deepseek-api'],
-    extraFoldEvents: ['job/registered', 'job/settled'],
-  }),
-  // Same cordis, stock entries and job events as 0.2.1-rc.2.
-  baseline('v0.2.1-rc.3', 'dsh-v0.2.1-rc.3', '0.2.1-rc.3', {
-    cordis: '4.0.5',
-    stockIds: ['llm-deepseek', 'web-search-deepseek', 'web-deepseek-api'],
-    extraFoldEvents: ['job/registered', 'job/settled'],
+  baseline('v0.2.1-rc.2', 'dsh-v0.2.1-rc.2', '0.2.1-rc.2', { cordis: '4.0.5', ...line021Seams }),
+  baseline('v0.2.2-rc.1', 'dsh-v0.2.2-rc.1', '0.2.2-rc.1', { ...line022Seams }),
+  baseline('v0.3.0-rc.2', 'dsh-v0.3.0-rc.2', '0.3.0-rc.2', {
+    ...line022Seams,
+    cordis: '4.2.0',
+    driver: 'data',
+    driverDeps: {
+      '@deepseek-ai/dsh-session-store': '0.3.0-rc.2',
+      '@deepseek-ai/dsh-session-data': '0.3.0-rc.2',
+      '@deepseek-ai/dsh-session-persistence': '0.3.0-rc.2',
+    },
+    primitivesRoot: 'packages/client/ui-primitives/src/client',
+    backfillFold: {
+      registryFile: 'packages/session/session-projection/src/index.ts',
+      cacheFile: 'packages/session/session-projection-cache/src/index.ts',
+      sliced: 'data',
+    },
+    account: {
+      serviceFile: 'packages/account/deepseek-account/src/index.ts',
+      serviceNeedle: 'interface Context { deepseekAccount: DeepSeekAccount }',
+      providerFile: 'packages/account/deepseek-account/src/index.ts',
+      bundleNeedle: "'@deepseek-ai/dsh-deepseek-account'",
+    },
   }),
 ]

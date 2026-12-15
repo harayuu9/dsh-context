@@ -1,16 +1,12 @@
-/** The op-log generation's host fold derives one record per op; older hosts serve no `fileOps`, so the
- * legacy path derives ops from the served nodes. `before` is the exclusive upper seq bound. */
-
 import type { FileOpRecord, RequestRecord, SurfaceNode } from '../shared/types'
-import { opsOfCall, parseCallArgs } from '../shared/fileOps'
+import { isImageFileOp, opsOfCall, parseCallArgs } from '../shared/fileOps'
 import { leafNameOf } from '../shared/attachment'
-// The harness's browser-safe file-address layer, inlined by the bundle to produce `dsh-resource://file/…`.
-import { fileAddressFor } from '@deepseek-ai/dsh-util-workspace-path'
+import { fileAddressFor, isAbsoluteWorkspacePath, resolveWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import type { ConversationNodeLike } from './services'
 
 export type FileOp = FileOpRecord
 export type FileOpKind = FileOpRecord['kind']
-export type FileForm = 'text' | 'image' | 'dir'
+type FileForm = 'text' | 'image' | 'dir'
 
 export interface FileEntry {
   path: string
@@ -21,16 +17,14 @@ export interface FileEntry {
   added: number
   removed: number
   ops: FileOp[]
-  /** Set when `path` is a pathless search's PATTERN, not a file path — display must not relativize it. */
   pattern?: true
 }
 
-/** The surface node that carries an op: a nested Code-Mode op lives on its parent `run_code` result. */
 export function surfaceSeqOf(op: FileOp): number {
   return op.parent ?? op.seq
 }
 
-export interface FileKindTotal { files: number; ops: number }
+interface FileKindTotal { files: number; ops: number }
 
 export interface FileActivity {
   entries: FileEntry[]
@@ -38,12 +32,10 @@ export interface FileActivity {
 }
 
 export function formOf(tool: string, path: string): FileForm {
-  if (tool === 'read_image' || IMAGE_EXT.test(path)) return 'image'
-  if (path.endsWith('/')) return 'dir'
+  if (isImageFileOp(tool, path)) return 'image'
+  if (path.endsWith('/') || path.endsWith('\\')) return 'dir'
   return 'text'
 }
-
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i
 
 export interface FileGlyph {
   glyph: string
@@ -124,7 +116,6 @@ function dirGlyph(base: string): FileGlyph {
 function fileGlyph(base: string): FileGlyph {
   const name = base.toLowerCase()
   const dot = name.lastIndexOf('.')
-  // A dot at position 0 is a dotfile, not an extension — `.env` below reads by name.
   const ext = dot > 0 ? name.slice(dot + 1) : ''
   if (name.endsWith('.lock') || LOCK_NAMES.includes(name)) return { glyph: '🔒', tip: 'files.glyph.lock' }
   if (TEST_NAME.test(name)) return { glyph: '🧪', tip: 'files.glyph.tests' }
@@ -145,7 +136,7 @@ function fileGlyph(base: string): FileGlyph {
 }
 
 export function baseNameOf(path: string): string {
-  return leafNameOf(path.endsWith('/') ? path.slice(0, -1) : path)
+  return leafNameOf(trimSeps(path))
 }
 
 export function glyphOf(path: string, form: FileForm): FileGlyph {
@@ -154,16 +145,63 @@ export function glyphOf(path: string, form: FileForm): FileGlyph {
   return form === 'dir' ? dirGlyph(base) : fileGlyph(base)
 }
 
-const DRIVE_PATH = /^[a-zA-Z]:[\\/]/
+const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\)/
 
-/** Absolute paths stay verbatim; a relative one resolves against the workspace root, else undefined. */
-export function absPathOf(path: string, workspace: string | undefined): string | undefined {
-  if (path.startsWith('/') || DRIVE_PATH.test(path)) return path
-  if (workspace === undefined || workspace === '' || path.startsWith('.')) return undefined
-  return workspace.replace(/\/+$/, '') + '/' + path.replace(/^\/+/, '')
+function isWindowsPath(path: string): boolean {
+  return WINDOWS_PATH.test(path)
 }
 
-/** The session-scoped `dsh-resource://file/…` address, built by the harness's own `fileAddressFor`. */
+function trimSeps(path: string): string {
+  return path.replace(/[\\/]+$/, '')
+}
+
+function dotPathOf(path: string, windows: boolean): string {
+  const sep = windows ? '\\' : '/'
+  const native = windows ? path.replace(/\//g, '\\') : path
+  const trimmed = native
+    .replace(windows ? /^\\+/ : /^\/+/, '')
+    .replace(windows ? /\\{2,}/g : /\/{2,}/g, sep)
+  const dotPrefix = windows ? /^(?:\.\\)+/ : /^(?:\.\/)+/
+  const bare = trimmed.replace(dotPrefix, '')
+  if (bare === '' || bare === '.') return '.'
+  if (bare === '..' || bare.startsWith(`..${sep}`)) return bare
+  return `.${sep}${bare}`
+}
+
+function windowsDisplayPathOf(path: string, workspace: string | undefined): string {
+  const full = path.replace(/\//g, '\\')
+  const root = workspace === undefined ? '' : trimSeps(workspace.replace(/\//g, '\\'))
+  if (root !== '') {
+    const lowerRoot = root.toLowerCase()
+    const lowerFull = full.toLowerCase()
+    if (lowerFull === lowerRoot) return '.'
+    if (lowerFull.startsWith(`${lowerRoot}\\`)) return dotPathOf(full.slice(root.length + 1), true)
+  }
+  if (isAbsoluteWorkspacePath(full)) return full
+  return dotPathOf(full, true)
+}
+
+function posixDisplayPathOf(path: string, workspace: string | undefined): string {
+  if (workspace === '/') {
+    if (path === '/') return '.'
+    if (path.startsWith('/')) return dotPathOf(path.slice(1), false)
+  }
+  const root = workspace === undefined ? '' : trimSeps(workspace)
+  if (root !== '') {
+    if (path === root) return '.'
+    if (path.startsWith(`${root}/`)) return dotPathOf(path.slice(root.length + 1), false)
+  }
+  if (path.startsWith('/')) return path
+  return dotPathOf(path, false)
+}
+
+export function absPathOf(path: string, workspace: string | undefined): string | undefined {
+  if (isAbsoluteWorkspacePath(path)) return isWindowsPath(path) ? path.replace(/\//g, '\\') : path
+  if (workspace === undefined || workspace === '' || path.startsWith('.')) return undefined
+  const resolved = resolveWorkspacePath(workspace, path)
+  return isWindowsPath(workspace) ? resolved.replace(/\//g, '\\') : resolved
+}
+
 export function previewAddressOf(
   path: string,
   form: FileForm,
@@ -175,29 +213,25 @@ export function previewAddressOf(
   try {
     return fileAddressFor(sessionId, workspace, path)
   } catch {
-    // A lone surrogate in an untrusted log path fails URI encoding: not previewable, never a thrown render.
     return undefined
   }
 }
 
-/** The display form of a relative remainder: leading `./` drops, but an all-`./` degenerate shows as itself. */
-function bareOf(remainder: string): string {
-  const bare = remainder.replace(/^(?:\.\/)+/, '')
-  return bare !== '' ? bare : remainder
-}
-
-/** Inside the workspace the path shortens to the bare workspace-relative form; other forms stay verbatim. */
 export function displayPathOf(path: string, workspace: string | undefined): string {
-  const root = workspace !== undefined && workspace.length > 1 ? workspace.replace(/\/+$/, '') : undefined
-  if (root !== undefined) {
-    if (path === root || path === root + '/') return './'
-    if (path.startsWith(root + '/')) return bareOf(path.slice(root.length + 1))
-  }
-  if (path.startsWith('/') || DRIVE_PATH.test(path)) return path
-  return bareOf(path)
+  return displayStyleOf(path, workspace) === 'windows'
+    ? windowsDisplayPathOf(path, workspace)
+    : posixDisplayPathOf(path, workspace)
 }
 
-function aggregateOps(ops: readonly FileOp[], before: number | null): FileActivity {
+type DisplayStyle = 'windows' | 'posix'
+
+export function displayStyleOf(path: string, workspace: string | undefined): DisplayStyle {
+  if (path.startsWith('/')) return 'posix'
+  if (isWindowsPath(path) || (workspace !== undefined && isWindowsPath(workspace))) return 'windows'
+  return workspace === undefined && path.includes('\\') ? 'windows' : 'posix'
+}
+
+export function totalsOf(entries: readonly FileEntry[]): FileActivity['totals'] {
   const totals: FileActivity['totals'] = {
     read: { files: 0, ops: 0 },
     write: { files: 0, ops: 0 },
@@ -206,11 +240,28 @@ function aggregateOps(ops: readonly FileOp[], before: number | null): FileActivi
     added: 0,
     removed: 0,
   }
+  for (const e of entries) {
+    if (e.reads > 0) totals.read.files++
+    if (e.writes > 0) totals.write.files++
+    if (e.searches > 0) totals.search.files++
+    totals.read.ops += e.reads
+    totals.write.ops += e.writes
+    totals.search.ops += e.searches
+    if (e.form === 'image') {
+      totals.image.files++
+      totals.image.ops += e.ops.length
+    }
+    totals.added += e.added
+    totals.removed += e.removed
+  }
+  return totals
+}
+
+function aggregateOps(ops: readonly FileOp[], before: number | null): FileActivity {
   const byPath = new Map<string, FileEntry>()
   for (const op of ops) {
     const key = surfaceSeqOf(op)
     if (before !== null && key >= before) continue
-    totals[op.kind].ops++
     let entry = byPath.get(op.path)
     if (entry === undefined) {
       entry = {
@@ -234,23 +285,32 @@ function aggregateOps(ops: readonly FileOp[], before: number | null): FileActivi
     entry.ops.push(op)
   }
   const entries = [...byPath.values()]
-  for (const e of entries) {
-    e.ops.sort((a, b) => b.seq - a.seq)
-    if (e.reads > 0) totals.read.files++
-    if (e.writes > 0) totals.write.files++
-    if (e.searches > 0) totals.search.files++
-    if (e.form === 'image') {
-      totals.image.files++
-      totals.image.ops += e.ops.length
-    }
-    totals.added += e.added
-    totals.removed += e.removed
-  }
+  for (const e of entries) e.ops.sort((a, b) => b.seq - a.seq)
   entries.sort((a, b) => b.ops[0].seq - a.ops[0].seq)
-  return { entries, totals }
+  return { entries, totals: totalsOf(entries) }
 }
 
-/** Op-log generation's read; `gone` is joined from the detail's archive at render time. */
+export function mergeByDisplay(entries: readonly FileEntry[], workspace: string | undefined): FileEntry[] {
+  const byDisplay = new Map<string, FileEntry>()
+  for (const e of entries) {
+    const key = e.pattern === true ? `p:${e.path}` : displayPathOf(e.path, workspace)
+    const prev = byDisplay.get(key)
+    if (prev === undefined) {
+      byDisplay.set(key, { ...e, ops: [...e.ops] })
+      continue
+    }
+    prev.reads += e.reads
+    prev.writes += e.writes
+    prev.searches += e.searches
+    prev.added += e.added
+    prev.removed += e.removed
+    prev.ops.push(...e.ops)
+    if (isAbsoluteWorkspacePath(e.path)) prev.path = e.path
+  }
+  for (const e of byDisplay.values()) e.ops.sort((a, b) => b.seq - a.seq)
+  return [...byDisplay.values()]
+}
+
 export function activityOfOps(ops: readonly FileOpRecord[], archive: readonly SurfaceNode[], before: number | null): FileActivity {
   const goneBySeq = new Map<number, number>()
   for (const n of archive) if (n.gone !== undefined) goneBySeq.set(n.seq, n.gone)
@@ -292,10 +352,8 @@ function programOf(conv: ConversationNodeLike | undefined): string | undefined {
   return typeof description === 'string' && description !== '' ? description : undefined
 }
 
-/** Depth guard for nested Code-Mode trees: the SDK bindings exclude `run_code` itself, so a real tree is one level deep. */
 const SUBCALL_MAX_DEPTH = 8
 
-/** The legacy nested walk: each settled sub-dispatch resolving to a file target books one op on the parent. */
 function foldSubCalls(
   blocks: readonly unknown[],
   parent: SurfaceNode,
@@ -325,7 +383,6 @@ function foldSubCalls(
   }
 }
 
-/** The INLINE generation's derivation from served nodes joined with the conversation window (window-bound). */
 export function activityOf(
   nodes: SurfaceNode[],
   convOf: (seq: number) => ConversationNodeLike | undefined,
@@ -353,14 +410,11 @@ export function activityOf(
         foldSubCalls(subCalls, n, programOf(conv), ops, new Set<object>(), 1)
       }
     } catch {
-      // Malformed join data can never matter.
     }
   }
   return aggregateOps(ops, null)
 }
 
-/** The browser step whose surface SHOWS the result node: the first request dispatched after it while it
- * was still alive. Sorted here because the wire's append order is not guaranteed (restored rows re-order). */
 export function locateStepOf(requests: RequestRecord[], seq: number, gone: number | undefined): number | 'live' | null {
   const sorted = requests.slice().sort((a, b) => a.seq - b.seq)
   for (const r of sorted) {

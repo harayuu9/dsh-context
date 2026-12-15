@@ -1,26 +1,19 @@
-/** The date-range picker: one pill carries both ends of the LIVE window, and two clicks make the range in any order —
- * the pair is SORTED, so every reader downstream only ever sees `from <= to`. The panel portals to <body> and fixes off
- * its trigger's rect (the `lc-ov` scroller would clip it); scroll, resize, outside press or Escape closes it. */
-
-import { useEffect, useLayoutEffect, useRef, useState, type ReactElement } from 'react'
+import { useRef, useState, type ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 import { MONTH_KEY_RE, monthGridOf, shiftDayKey, shiftMonthKey } from '../../shared/days'
 import { orderedDayRange, type DayRange } from '../overview'
 import type { ViewKit } from '../viewkit'
+import { HIDDEN_PANEL, useAnchoredPanel } from './anchoredPanel'
 import { useEscapeClose } from './escapeClose'
 import { IconChevronDown } from '../primitives'
 
 export interface DateRangeProps {
-  /** The scope's day span: the picked range, else the preset's window as days (open end = today); null = unbounded. */
   value: DayRange | null
   picked: boolean
   onChange: (range: DayRange | null) => void
   today: string
   locale: string
 }
-
-const GAP = 6
-const MARGIN = 8
 
 const CELL_ID = 'lc-dp-day'
 
@@ -46,46 +39,12 @@ export function makeDateRange(kit: ViewKit): (props: DateRangeProps) => ReactEle
     const [cursor, setCursor] = useState('')
     const [anchor, setAnchor] = useState<string | null>(null)
     const [hover, setHover] = useState<string | null>(null)
-    const [spot, setSpot] = useState<{ left: number; top: number } | null>(null)
     const rootRef = useRef<HTMLDivElement | null>(null)
     const panelRef = useRef<HTMLDivElement | null>(null)
 
     const close = (): void => { setOpen(false) }
     useEscapeClose(open, close)
-
-    // Outside press closes; scroll and resize retract the panel instead of leaving it off its moved anchor.
-    useEffect(() => {
-      if (!open) return undefined
-      const onDown = (ev: MouseEvent): void => {
-        const target = ev.target
-        if (!(target instanceof Node)) return
-        if (rootRef.current?.contains(target) === true || panelRef.current?.contains(target) === true) return
-        close()
-      }
-      window.addEventListener('mousedown', onDown)
-      window.addEventListener('scroll', close, true)
-      window.addEventListener('resize', close)
-      return () => {
-        window.removeEventListener('mousedown', onDown)
-        window.removeEventListener('scroll', close, true)
-        window.removeEventListener('resize', close)
-      }
-    }, [open])
-
-    // Re-seat the panel after every commit; the equality check makes a same-spot re-measure a no-op, so this
-    // every-render measurement cannot loop. Object.is, not ===: an unmeasurable anchor reads NaN, and NaN === NaN is false.
-    useLayoutEffect(() => {
-      const anchorEl = rootRef.current
-      const panelEl = panelRef.current
-      if (!open || anchorEl === null || panelEl === null) return
-      const rect = anchorEl.getBoundingClientRect()
-      const left = Math.max(MARGIN, Math.min(rect.right - panelEl.offsetWidth, window.innerWidth - panelEl.offsetWidth - MARGIN))
-      const below = rect.bottom + GAP
-      const top = below + panelEl.offsetHeight > window.innerHeight - MARGIN
-        ? Math.max(MARGIN, rect.top - panelEl.offsetHeight - GAP)
-        : below
-      setSpot(current => current !== null && Object.is(current.left, left) && Object.is(current.top, top) ? current : { left, top })
-    })
+    const spot = useAnchoredPanel(open, rootRef, panelRef, close)
 
     const draft = anchor === null ? props.value : orderedDayRange(anchor, hover ?? anchor)
     const grid = open ? monthGridOf(month) : null
@@ -132,23 +91,21 @@ export function makeDateRange(kit: ViewKit): (props: DateRangeProps) => ReactEle
       if (next !== null && next <= props.today && next.slice(0, 7) === month) setCursor(next)
     }
 
-    const shown = spot !== null && open ? spot : null
-    // A first click with no hover yet has chosen only the start, so the end keeps its placeholder rather than echoing it.
     const from = draft?.from
     const to = anchor !== null && hover === null ? undefined : draft?.to
     return (
       <div className="lc-dp" ref={rootRef}>
         <button
           type="button"
-          className={'lc-dp-trigger' + (props.picked ? ' lc-dp-trigger-on' : '')}
+          className={`lc-dp-trigger${props.picked ? ' lc-dp-trigger-on' : ''}`}
           aria-haspopup="dialog"
           aria-expanded={grid !== null}
           aria-label={t('ov.date.open')}
           onClick={() => { if (open) { close() } else { show() } }}
         >
-          <span className={'lc-dp-half' + (from === undefined ? ' lc-dp-half-empty' : '')}>{from ?? t('ov.date.from')}</span>
+          <span className={`lc-dp-half${from === undefined ? ' lc-dp-half-empty' : ''}`}>{from ?? t('ov.date.from')}</span>
           <span className="lc-dp-sep">→</span>
-          <span className={'lc-dp-half' + (to === undefined ? ' lc-dp-half-empty' : '')}>{to ?? t('ov.date.to')}</span>
+          <span className={`lc-dp-half${to === undefined ? ' lc-dp-half-empty' : ''}`}>{to ?? t('ov.date.to')}</span>
           <IconChevronDown size={12} />
         </button>
         {grid === null ? null : createPortal(
@@ -157,9 +114,7 @@ export function makeDateRange(kit: ViewKit): (props: DateRangeProps) => ReactEle
             className="lc-tip lc-dp-panel"
             role="dialog"
             aria-label={t('ov.date.label')}
-            style={shown === null
-              ? { left: 0, top: 0, visibility: 'hidden' }
-              : { left: shown.left, top: shown.top }}
+            style={spot ?? HIDDEN_PANEL}
           >
             <div className="lc-dp-nav">
               <button type="button" className="lc-dp-navbtn" aria-label={t('ov.date.prev')} onClick={() => { stepMonth(-1) }}>‹</button>
@@ -190,15 +145,14 @@ export function makeDateRange(kit: ViewKit): (props: DateRangeProps) => ReactEle
                     const future = key > props.today
                     const edge = draft !== null && (key === draft.from || key === draft.to)
                     const inRange = draft !== null && key >= draft.from && key <= draft.to
-                    const className = 'lc-dp-cell'
-                      + (inRange ? ' lc-dp-in' : '')
-                      + (edge ? ' lc-dp-edge' : '')
-                      + (key === cursor ? ' lc-dp-cursor' : '')
-                      + (key === props.today ? ' lc-dp-today' : '')
-                      + (future ? ' lc-dp-future' : '')
+                    const className = `lc-dp-cell${
+                      inRange ? ' lc-dp-in' : ''
+                    }${edge ? ' lc-dp-edge' : ''
+                    }${key === cursor ? ' lc-dp-cursor' : ''
+                    }${key === props.today ? ' lc-dp-today' : ''
+                    }${future ? ' lc-dp-future' : ''}`
                     const day = String(Number(key.slice(8, 10)))
                     if (future) {
-                      // The keyboard cursor never lands here, so this cell carries no activedescendant id.
                       return (
                         <span className={className} role="gridcell" aria-disabled="true" aria-label={key} key={d}>
                           {day}

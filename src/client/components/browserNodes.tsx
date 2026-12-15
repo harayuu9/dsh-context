@@ -1,16 +1,17 @@
 import type { ReactElement, ReactNode } from 'react'
 import type { Category, SurfaceNode } from '../../shared/types'
-import type { Assembled } from '../assemble'
+import type { Assembled } from '../../shared/assemble'
 import type { ConversationNodeLike } from '../services'
 import type { AttachmentKit } from './attachments'
 import type { RichKit } from './richText'
-import { TextSection, BlocksBody, toolErrOf, ToolCallCard } from './browserToolCard'
-import type { DetailLabels } from './browserToolCard'
+import { TextSection, BlocksBody, toolErrOf, ToolCallCard, type DetailLabels } from './browserToolCard'
+import { imageBlocksOf } from '../../shared/attachment'
 
 export function NodeContent(props: {
   node: SurfaceNode
   conv: ConversationNodeLike | undefined
   hint: ReactNode
+  pendingHint: ReactNode
   rich: RichKit
   att: AttachmentKit
   labels: DetailLabels
@@ -49,26 +50,50 @@ export function NodeContent(props: {
     )
   }
   if (conv.kind === 'compaction') {
+    const summary = compactionSummaryOf(conv)
+    const images = Array.isArray(conv.content) && conv.content.length > 0 ? conv.content : null
+    if (summary === null && images === null) return <div className="lc-br-note">{props.hint}</div>
     return (
       <>
-        {typeof conv.summary === 'string' && conv.summary !== ''
-          ? <TextSection label={labels.summary} text={conv.summary} rich={rich} lines={labels.lines} />
-          : null}
-        {Array.isArray(conv.content)
-          ? <BlocksBody blocks={conv.content} textLabel={labels.content} rich={rich} att={att} labels={labels} />
-          : props.hint !== null ? <div className="lc-br-note">{props.hint}</div> : null}
+        {summary === null ? null : <TextSection label={labels.summary} text={summary} rich={rich} lines={labels.lines} />}
+        {images === null ? null : <BlocksBody blocks={images} textLabel={labels.content} rich={rich} att={att} labels={labels} />}
+        {conversationLacksDetail(conv) && props.pendingHint !== null ? <div className="lc-br-note">{props.pendingHint}</div> : null}
       </>
     )
   }
-  if (Array.isArray(conv.content)) {
+  if (Array.isArray(conv.content) && conv.content.length > 0) {
     return <BlocksBody blocks={conv.content} textLabel={labels.content} rich={rich} att={att} labels={labels} />
   }
   return <div className="lc-br-note">{props.hint}</div>
 }
 
-/** The harness's finalized compaction node carries only the summary; its checkpoint images come from the history read. */
-export function isBareCompaction(conv: ConversationNodeLike): boolean {
-  return conv.kind === 'compaction' && !Array.isArray(conv.content)
+function compactionSummaryOf(conv: ConversationNodeLike): string | null {
+  return typeof conv.summary === 'string' && conv.summary !== '' ? conv.summary : null
+}
+
+export function conversationLacksDetail(conv: ConversationNodeLike): boolean {
+  if (conv.kind === 'assistant' || conv.kind === 'tool-result') return false
+  if (conv.kind === 'compaction') return !Array.isArray(conv.content)
+  return !Array.isArray(conv.content) || conv.content.length === 0
+}
+
+export function conversationMergeOf(
+  base: ReadonlyMap<number, ConversationNodeLike>,
+  fetched: ReadonlyMap<number, ConversationNodeLike>,
+): ReadonlyMap<number, ConversationNodeLike> {
+  if (fetched.size === 0) return base
+  const merged = new Map(base)
+  for (const [seq, node] of fetched) {
+    const current = merged.get(seq)
+    if (current === undefined) merged.set(seq, node)
+    else if (conversationLacksDetail(current)) {
+      const next = current.kind === 'compaction' && compactionSummaryOf(current) !== null
+        ? { ...current, content: imageBlocksOf(node.content) }
+        : node
+      if (!conversationLacksDetail(next)) merged.set(seq, next)
+    }
+  }
+  return merged
 }
 
 export function byCatOf(asm: Assembled): Partial<Record<Category, SurfaceNode[]>> {
@@ -95,29 +120,7 @@ export function msgKindsOf(n: SurfaceNode, conv: ConversationNodeLike | undefine
       else if (k === 'tool-call') tool = true
     }
   }
-  return {
-    think,
-    tool: tool || (Array.isArray(n.calls) && n.calls.length > 0),
-    // The fold stamps `text` exactly for non-blank replies, so the stamp itself is the reply bit.
-    answer: typeof n.text === 'string' && n.text !== '',
-  }
-}
-
-/** The only scan face for thinking blocks — the fold stamps no reasoning on the node. */
-export function reasoningTextOf(conv: ConversationNodeLike | undefined): string {
-  if (conv === undefined) return ''
-  let out = ''
-  for (const blocks of [conv.blocks, conv.content]) {
-    if (!Array.isArray(blocks)) continue
-    for (const b of blocks) {
-      const blk = b !== null && typeof b === 'object' ? b as { type?: unknown; kind?: unknown; text?: unknown } : null
-      const k = blk !== null
-        ? typeof blk.kind === 'string' ? blk.kind : typeof blk.type === 'string' ? blk.type : ''
-        : ''
-      if (k === 'reasoning' && typeof blk?.text === 'string') out += blk.text + '\n'
-    }
-  }
-  return out
+  return { think, tool: tool || (Array.isArray(n.calls) && n.calls.length > 0), answer: typeof n.text === 'string' && n.text !== '' }
 }
 
 export const ROW_KINDS = ['think', 'tool', 'answer'] as const

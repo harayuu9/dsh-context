@@ -1,25 +1,21 @@
 import { useEffect, useRef, useState, type ReactElement } from 'react'
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { AgentNode } from '../agentTree'
-import { fmtDurationCompact, modelLabelOf } from '../agentTree'
+import { fmtDurationCompact, modelLabelOf, type AgentNode } from '../agentTree'
 import { type CommsRow } from '../fleetDetail'
 import { CommsParties, commsTextOf } from './commsRow'
-import { tasksOfOwner, teamMemberOf, type FleetTeam } from '../fleetTeam'
+import { SkeletonRows } from './skeleton'
+import { tasksOfOwnerId, teamMemberOf, type FleetTeam } from '../fleetTeam'
 import { fmtTime } from '../format'
 import type { FleetDetail, FleetMemberInfo } from '../../shared/types'
 import type { ViewKit } from '../viewkit'
 
 export interface AgentInspectorProps {
   node: AgentNode
-  /** Whether this inspector is stuck to a pin; false = hover-follow/current. */
   pinned: boolean
   team: FleetTeam | null
-  /** The node's fleet-detail read: undefined while in flight, null detail = the route served nothing. */
   detail: { detail: FleetDetail | null } | undefined
-  /** The lead's roster facts (duty descriptions ride these, not the projection). */
   roster: readonly FleetMemberInfo[]
   comms: CommsRow[]
-  /** Display label of any session id (forest label, else roster name, else raw id). */
   labelOf: (id: string) => string
   onOpen: (id: string) => void
   onPin: (id: string | null) => void
@@ -35,14 +31,13 @@ export function AgentInspector(props: AgentInspectorProps): ReactElement {
   const promptRef = useRef<HTMLDivElement | null>(null)
   const [promptClamped, setPromptClamped] = useState(false)
   const prompt = props.detail?.detail?.initialPrompt
-  // The expand toggle only earns its place when the clamp actually cut the prompt.
   useEffect(() => {
     setPromptOpen(false)
     const el = promptRef.current
     setPromptClamped(el !== null && el.scrollHeight > el.clientHeight + 1)
   }, [prompt])
   const member = teamMemberOf(team, node.id)
-  const owned = member !== null ? tasksOfOwner(team, member.name) : []
+  const owned = tasksOfOwnerId(team, node.id)
   const detail = props.detail?.detail ?? null
   const memberInfo = member !== null ? props.roster.find(r => r.name === member.name) : undefined
 
@@ -120,21 +115,23 @@ export function AgentInspector(props: AgentInspectorProps): ReactElement {
         </div>
       ) : null}
 
-      {member !== null ? (
+      {member !== null || owned.length > 0 ? (
         <div className="lc-inspector-section">
-          <div className="lc-inspector-caption">{t('fleet.membership')}</div>
-          <div className="lc-inspector-member">
-            <span className="lc-agents-badge lc-inspector-member-name">{member.name}</span>
-            <span className="lc-agents-badge">{t(member.role === 'lead' ? 'fleet.role.lead' : 'fleet.role.teammate')}</span>
-            {member.phase !== 'active'
-              ? (
-                <span className={'lc-agents-badge' + (member.phase === 'failed' ? ' lc-agents-badge-err' : '')}>
-                  {t(member.phase === 'failed' ? 'fleet.phase.failed' : 'fleet.phase.provisioning')}
-                </span>
-              )
-              : null}
-            {member.error !== undefined ? <span className="lc-inspector-error">{member.error}</span> : null}
-          </div>
+          <div className="lc-inspector-caption">{t(member !== null ? 'fleet.membership' : 'fleet.pulse.tasks')}</div>
+          {member !== null ? (
+            <div className="lc-inspector-member">
+              <span className="lc-agents-badge lc-inspector-member-name">{member.name}</span>
+              <span className="lc-agents-badge">{t(member.role === 'lead' ? 'fleet.role.lead' : 'fleet.role.teammate')}</span>
+              {member.phase !== 'active'
+                ? (
+                  <span className={`lc-agents-badge${member.phase === 'failed' ? ' lc-agents-badge-err' : ''}`}>
+                    {t(member.phase === 'failed' ? 'fleet.phase.failed' : 'fleet.phase.provisioning')}
+                  </span>
+                )
+                : null}
+              {member.error !== undefined ? <span className="lc-inspector-error">{member.error}</span> : null}
+            </div>
+          ) : null}
           {memberInfo !== undefined && memberInfo.description !== '' ? (
             <div className="lc-inspector-member-desc">{memberInfo.description}</div>
           ) : null}
@@ -182,7 +179,7 @@ export function AgentInspector(props: AgentInspectorProps): ReactElement {
       {prompt !== undefined ? (
         <div className="lc-inspector-section">
           <div className="lc-inspector-caption">{t('fleet.prompt')}</div>
-          <div ref={promptRef} className={'lc-inspector-prompt' + (promptOpen ? ' lc-inspector-prompt-open' : '')}>
+          <div ref={promptRef} className={`lc-inspector-prompt${promptOpen ? ' lc-inspector-prompt-open' : ''}`}>
             {prompt}
           </div>
           {promptClamped || promptOpen ? (
@@ -193,7 +190,7 @@ export function AgentInspector(props: AgentInspectorProps): ReactElement {
         </div>
       ) : null}
 
-      {props.detail === undefined ? <div className="lc-inspector-loading">{t('fleet.detailLoading')}</div> : null}
+      {props.detail === undefined ? <div className="lc-inspector-loading" role="status" aria-busy="true"><SkeletonRows rows={3} /></div> : null}
 
       {props.comms.length > 0 ? (
         <div className="lc-inspector-section">

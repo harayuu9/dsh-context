@@ -1,13 +1,10 @@
-import { assemble } from '../assemble'
-import type { Assembled } from '../assemble'
+import { lruTouch } from '../boundedCache'
+import { trimRetentionMap } from '../retention'
+import { assemble, type Assembled } from '../../shared/assemble'
 import type { ContextHeaders, ContextTimeline } from '../../shared/types'
 
-/** Per-owner derived values, weakly keyed by the served projection (or a composite owner) so a superseded cache
- *  can be collected without manual eviction; the detail store keeps at most a handful of payloads alive. */
 const derived = new WeakMap<object, Map<string, unknown>>()
 
-/** Reuse a pure derivation across remounts (tab switches, sidebar reopen) while the same projection object is
- * current; the value must be a pure function of the projection and `key`. */
 export function cachedByData<T>(owner: object, key: string, compute: () => T): T {
   let values = derived.get(owner)
   if (values === undefined) {
@@ -15,13 +12,16 @@ export function cachedByData<T>(owner: object, key: string, compute: () => T): T
     derived.set(owner, values)
   }
   const hit = values.get(key)
-  if (hit !== undefined) return hit as T
+  if (hit !== undefined) {
+    lruTouch(values, key)
+    return hit as T
+  }
   const value = compute()
   values.set(key, value)
+  trimRetentionMap(values, 'derivedOwner')
   return value
 }
 
-/** assemble() is a pure walk over projection + header epoch; hover previews and remounts revisit the same steps. */
 const NO_HEADERS = {}
 const assembled = new WeakMap<ContextTimeline, WeakMap<object, Map<number | null, Assembled>>>()
 
@@ -38,8 +38,12 @@ export function assembleCached(data: ContextTimeline, headers: ContextHeaders | 
     byHeaders.set(headerKey, bySeq)
   }
   const hit = bySeq.get(seq)
-  if (hit !== undefined) return hit
+  if (hit !== undefined) {
+    lruTouch(bySeq, seq)
+    return hit
+  }
   const value = assemble(data, headers, seq)
   bySeq.set(seq, value)
+  trimRetentionMap(bySeq, 'derivedSeq')
   return value
 }

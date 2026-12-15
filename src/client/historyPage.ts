@@ -1,9 +1,6 @@
-/** Targeted full-content fetch: ONE seq-anchored `remote.session.page` read, cached per session; the face
- * resolves through the DECLARED inject that `remote` and `remote.session` must share. */
-
 import { useSyncExternalStore } from 'react'
-import { lruTouch, lruTrim } from './lru'
-import { attachmentOf } from '../shared/attachment'
+import { makeRetentionCache } from './retention'
+import { imageBlocksOf } from '../shared/attachment'
 import type {
   ClientCtx, ContentFetcher, ConversationNodeLike, HeaderFetcher,
   HistoryEntryLike, SessionAddressLike, SessionPageFace,
@@ -12,7 +9,6 @@ import type { HeaderEpochContent } from '../shared/types'
 
 function eventOf(entry: unknown): { type: string; seq: number; data: Record<string, unknown> } | null {
   if (entry === null || typeof entry !== 'object') return null
-  // History records wrap the envelope in an `event` field; a bare envelope passes too.
   const inner = (entry as HistoryEntryLike).event ?? entry
   if (typeof inner !== 'object') return null
   const e = inner as { type?: unknown; seq?: unknown; data?: unknown }
@@ -31,19 +27,17 @@ function textOf(blocks: unknown): string | null {
   return out.trim() === '' ? null : out
 }
 
-/** The system prompt's exact text, joined with NO normalization: a whitespace-only prompt still renders. */
-function systemTextOf(blocks: unknown): string | null {
+function systemContentOf(blocks: unknown): { system: string; systemBlocks: Array<{ text: string }> } | null {
   if (!Array.isArray(blocks)) return null
-  let out = ''
-  let seen = false
-  for (const b of blocks) {
-    const text = b !== null && typeof b === 'object' ? (b as { type?: unknown; text?: unknown }).text : undefined
-    if (typeof text === 'string') {
-      out += text
-      seen = true
-    }
+  let system = ''
+  const systemBlocks: Array<{ text: string }> = []
+  for (const block of blocks) {
+    const text = block !== null && typeof block === 'object' ? (block as { type?: unknown; text?: unknown }).text : undefined
+    if (typeof text !== 'string') continue
+    system += text
+    systemBlocks.push({ text })
   }
-  return seen ? out : null
+  return systemBlocks.length > 0 ? { system, systemBlocks } : null
 }
 
 function assistantBlockOf(block: unknown): Record<string, unknown> {
@@ -54,17 +48,16 @@ function assistantBlockOf(block: unknown): Record<string, unknown> {
     case 'image':
       return { kind: 'image', ...(b.attachment !== undefined ? { attachment: b.attachment } : {}) }
     case 'tool-call':
-      return {
-        kind: 'tool-call',
-        name: typeof b.name === 'string' ? b.name : '?',
-        argsRaw: b.arguments,
-      }
+      return { kind: 'tool-call', name: typeof b.name === 'string' ? b.name : '?', argsRaw: b.arguments }
     default:
       return block !== null && typeof block === 'object' ? block as Record<string, unknown> : { value: block }
   }
 }
 
-/** The display subset of the browser's join; headers, boundaries, chunks, and bare calls project to nothing. */
+function messageFieldOf(data: Record<string, unknown>): Record<string, unknown> | null {
+  return data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : null
+}
+
 export function pageNodesOf(entries: readonly unknown[]): Map<number, ConversationNodeLike> {
   const nodes = new Map<number, ConversationNodeLike>()
   const calls = new Map<string, { name: string; argsRaw: string }>()
@@ -77,7 +70,6 @@ export function pageNodesOf(entries: readonly unknown[]): Map<number, Conversati
       if (typeof data.callId === 'string') {
         calls.set(data.callId, {
           name: typeof data.name === 'string' ? data.name : '?',
-          // The durable envelope stores arguments as a raw JSON string.
           argsRaw: typeof data.arguments === 'string' ? data.arguments : '',
         })
       }
@@ -92,39 +84,29 @@ export function pageNodesOf(entries: readonly unknown[]): Map<number, Conversati
     }
     if (type === 'user/message') {
       const source = data.source !== null && typeof data.source === 'object' ? data.source as Record<string, unknown> : null
-      const compactionId = source !== null
-        && source.kind === 'plugin' && typeof source.compactionId === 'string'
+      const compactionId = source?.kind === 'plugin' && typeof source.compactionId === 'string'
         ? source.compactionId
         : null
       if (compactionId !== null) {
-        // A compaction checkpoint: renders its summary (null when the page cut left it outside) and its images,
-        // never the model-visible text envelope.
-        const content = Array.isArray(data.content)
-          ? data.content.filter((b: unknown) => attachmentOf(b)?.kind === 'image')
-          : []
-        nodes.set(seq, { kind: 'compaction', seq, summary: summaries.get(compactionId) ?? null, content })
+        nodes.set(seq, { kind: 'compaction', seq, summary: summaries.get(compactionId) ?? null, content: imageBlocksOf(data.content) })
         continue
       }
-      nodes.set(seq, {
-        kind: 'user',
-        seq,
-        content: Array.isArray(data.content) ? data.content as readonly unknown[] : [],
-      })
+      nodes.set(seq, { kind: 'user', seq, content: Array.isArray(data.content) ? data.content as readonly unknown[] : [] })
+      continue
+    }
+    if (type === 'developer/message') {
+      const message = messageFieldOf(data)
+      nodes.set(seq, { kind: 'user', seq, content: Array.isArray(message?.content) ? message.content as readonly unknown[] : [] })
       continue
     }
     if (type === 'assistant/message') {
-      const message = data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : null
+      const message = messageFieldOf(data)
       const content = message !== null && Array.isArray(message.content) ? message.content : []
-      nodes.set(seq, {
-        kind: 'assistant',
-        seq,
-        blocks: (content as unknown[]).map(assistantBlockOf),
-      })
+      nodes.set(seq, { kind: 'assistant', seq, blocks: (content as unknown[]).map(assistantBlockOf) })
       continue
     }
     if (type === 'tool/result') {
-      // The V4 first-class tool-role message: `toolCallId`/`isError` live on the message; content is the block list.
-      const message = data.message !== null && typeof data.message === 'object' ? data.message as Record<string, unknown> : null
+      const message = messageFieldOf(data)
       const source = message?.source !== null && typeof message?.source === 'object' ? message.source as Record<string, unknown> : null
       const callId = typeof message?.toolCallId === 'string' ? message.toolCallId
         : typeof source?.callId === 'string' ? source.callId
@@ -137,7 +119,6 @@ export function pageNodesOf(entries: readonly unknown[]): Map<number, Conversati
         content: Array.isArray(message?.content) ? message.content as readonly unknown[] : [],
         isError: message?.isError === true,
       })
-      continue
     }
   }
   return nodes
@@ -153,7 +134,6 @@ function readPageOf(face: unknown): SessionPageFace['page'] | undefined {
   }
 }
 
-/** The gateway page verb from the DECLARED inject, bound up front: a method extracted unbound loses `this`. */
 let declaredPage: SessionPageFace['page'] | undefined
 
 const faceListeners = new Set<() => void>()
@@ -176,13 +156,10 @@ function faceSnapshot(): SessionPageFace['page'] | undefined {
   return declaredPage
 }
 
-/** A mount can RACE the declared inject (a watch rebuild remounts slot components before the injected
- * fiber re-fires), so the first render may see no face; the subscription rebuilds downstream fetchers. */
 export function useHistoryFace(): SessionPageFace['page'] | undefined {
   return useSyncExternalStore(subscribeHistoryFace, faceSnapshot, faceSnapshot)
 }
 
-/** `remote` and `remote.session` must sit in one fiber's requirement list; the callback owns the slot's lifetime. */
 export function watchHistoryFaces(ctx: ClientCtx): void {
   ctx.inject(['remote', 'remote.session'], (c) => {
     try {
@@ -196,7 +173,6 @@ export function watchHistoryFaces(ctx: ClientCtx): void {
 }
 
 function rowsOf(response: unknown): readonly unknown[] {
-  // The remote resolves to the ClientResult itself (`{ok, value}`); anything else rejects so the caller retries.
   let payload: unknown = response
   if (payload !== null && typeof payload === 'object' && 'ok' in payload) {
     const r = payload as { ok?: unknown; value?: unknown }
@@ -211,55 +187,39 @@ function rowsOf(response: unknown): readonly unknown[] {
   return rows
 }
 
-/** Cut pinned to `seq` (`beforeSeq` one past it); undefined without a face — callers keep their degradation. The address
- * resolves per read, so a parent the sessions service learns late still heals the retry. */
 function pageReaderOf(addressOf: () => SessionAddressLike): ((seq: number) => Promise<unknown>) | undefined {
   const page = declaredPage
   if (page === undefined) return undefined
-  return (seq) => {
-    return page({
-      address: addressOf(),
-      throughSeq: seq,
-      beforeSeq: seq + 1,
-    }, new AbortController().signal)
-  }
+  return seq =>
+    page({ address: addressOf(), throughSeq: seq, beforeSeq: seq + 1 }, new AbortController().signal)
 }
 
-/** Landed message cap for one mounted view's content cache: each entry holds a whole message (the largest are code
- * blocks or transcripts), so an unbounded page-lifetime map would grow with every hovered and located step. */
-const CONTENT_CACHE_MAX = 128
-
-/** Per-session fetcher over the gateway history face; undefined when no face resolved at build time. */
 export function makeContentFetcher(
   addressOf: () => SessionAddressLike,
 ): ContentFetcher | undefined {
   const read = pageReaderOf(addressOf)
   if (read === undefined) return undefined
-  const cache = new Map<number, ConversationNodeLike>()
+  const cache = makeRetentionCache<number, ConversationNodeLike>('historyContent')
   return async (seq) => {
     const hit = cache.get(seq)
-    if (hit !== undefined) {
-      lruTouch(cache, seq)
-      return hit
-    }
+    if (hit !== undefined) return hit
     const node = pageNodesOf(rowsOf(await read(seq))).get(seq) ?? null
-    if (node !== null) {
-      cache.set(seq, node)
-      lruTrim(cache, CONTENT_CACHE_MAX)
-    }
+    if (node !== null) cache.set(seq, node)
     return node
   }
 }
 
-/** A `request/header` yields each tool's description and raw schema, a `system/message` the prompt text. */
 function headerContentOf(event: { type: string; data: Record<string, unknown> }): HeaderEpochContent | null {
   const { type, data } = event
   if (type === 'system/message') {
     const message = data.message !== null && typeof data.message === 'object'
       ? data.message as Record<string, unknown>
       : null
-    const system = systemTextOf(message?.content)
-    return system === null ? null : { system, tools: [] }
+    const content = systemContentOf(message?.content)
+    if (content !== null) return { ...content, tools: [] }
+    return message !== null && Array.isArray(message.content) && message.content.length === 0
+      ? { system: '', systemBlocks: [], tools: [] }
+      : null
   }
   const rawHeader = data.header !== null && typeof data.header === 'object'
     ? data.header as Record<string, unknown>
@@ -280,23 +240,15 @@ function headerContentOf(event: { type: string; data: Record<string, unknown> })
   return { tools }
 }
 
-/** Landed epoch cap for one mounted view's header cache: an entry carries the epoch's full tool schemas and prompt
- * text (tens of KB each), so a session whose tools change per turn would otherwise pin every epoch it displayed. */
-const HEADER_CACHE_MAX = 12
-
-/** On-demand System/Tools content: landed pages cache per seq, so stepping back through epochs reuses them. */
 export function makeHeaderFetcher(
   addressOf: () => SessionAddressLike,
 ): HeaderFetcher | undefined {
   const read = pageReaderOf(addressOf)
   if (read === undefined) return undefined
-  const cache = new Map<number, HeaderEpochContent>()
+  const cache = makeRetentionCache<number, HeaderEpochContent>('historyHeader')
   return async (seq) => {
     const hit = cache.get(seq)
-    if (hit !== undefined) {
-      lruTouch(cache, seq)
-      return hit
-    }
+    if (hit !== undefined) return hit
     const rows = rowsOf(await read(seq))
     let picked: HeaderEpochContent | null = null
     for (const entry of rows) {
@@ -304,11 +256,9 @@ export function makeHeaderFetcher(
       if (ev === null || (ev.type !== 'request/header' && ev.type !== 'system/message')) continue
       const content = headerContentOf(ev)
       if (content === null) continue
-      // The page's exclusive bound is seq + 1, so every content event on it is the picked one or an OLDER one — cache them all.
       cache.set(ev.seq, content)
       if (ev.seq === seq) picked = content
     }
-    lruTrim(cache, HEADER_CACHE_MAX)
     return picked
   }
 }

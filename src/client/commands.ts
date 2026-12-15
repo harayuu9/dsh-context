@@ -1,24 +1,18 @@
-/** The command panel's derivation: the served execution log joined with the archive's `gone` stamps, plus the display
- * reads (preview text, duration, filter/sort) the card maps over. */
-
 import type { CommandRecord, CommandStats, SurfaceNode } from '../shared/types'
-import { firstLineOf, headProgramOf, hideableCdPrefix, shapeOfCmd } from '../shared/commands'
-import type { CommandShape } from '../shared/commands'
+import {
+  commandProgramsOf, commandTool, programOfCommand, firstLineOf, hideableCdPrefix, shapeOfCmd, type CommandShape,
+} from '../shared/commands'
 
 export type Command = CommandRecord
 export type CommandFilter = 'all' | 'failed' | 'slow' | 'background'
 export type CommandSort = 'latest' | 'slowest'
 
-/** A run at or past this wall time earns the Slow chip. */
 export const SLOW_MS = 10_000
 
-/** The surface node the run's result lives on: a nested Code-Mode record reveals on its parent run_code result;
- * a run without a result yet has nothing to reveal. */
 export function surfaceSeqOf(rec: CommandRecord): number | undefined {
   return rec.parent ?? rec.resultSeq
 }
 
-/** `gone` joins off the archive exactly like the file-op log's (fileActivity.activityOfOps). */
 export function commandsOf(records: readonly CommandRecord[], archive: readonly SurfaceNode[]): Command[] {
   const goneBySeq = new Map<number, number>()
   for (const n of archive) if (n.gone !== undefined) goneBySeq.set(n.seq, n.gone)
@@ -33,31 +27,29 @@ export function durationOf(rec: CommandRecord): number | undefined {
   return rec.end === undefined ? undefined : Math.max(0, rec.end - rec.start)
 }
 
-/** The collapsed one-line display of a command text: first line, minus a leading `cd <workspace> && ` prefix. */
 export function previewTextOf(cmd: string, workspace: string | undefined): string {
   return firstLineOf(cmd.slice(hideableCdPrefix(cmd, workspace)))
 }
 
-/** The collapsed row's command text: the first line, minus a leading `cd <workspace> && ` prefix. */
 export function previewOf(rec: CommandRecord, workspace: string | undefined): string {
-  return previewTextOf(rec.cmd, workspace)
+  return previewTextOf(rec.cmd ?? '', workspace)
 }
 
-/** One record's display facts, derived ONCE per served list: the shell parse, the preview and the shape badges all
- * scan the command text, and the panel re-renders on every keystroke and projection refresh. */
 export interface CommandView {
   rec: CommandRecord
   program: string
+  programs: string[]
   preview: string
   shape: CommandShape
 }
 
 function viewOf(rec: CommandRecord, workspace: string | undefined): CommandView {
-  return { rec, program: programOf(rec), preview: previewOf(rec, workspace), shape: shapeOfCmd(rec.cmd) }
+  const programs = commandProgramsOf(rec.tool, rec.cmd ?? '')
+  const program = programs[0] ?? programOf(rec)
+  const allPrograms = programs.length > 0 ? programs : [program]
+  return { rec, program, programs: allPrograms, preview: previewOf(rec, workspace), shape: shapeOfCmd(rec.cmd ?? '') }
 }
 
-/** A run's result text for the detail's result block; nested tool-result blocks (a Code-Mode parent's dispatch
- * result) flatten in. Null when the node carries no text. */
 export function resultTextOf(node: unknown): string | null {
   const out: string[] = []
   const walk = (blocks: readonly unknown[]): void => {
@@ -90,13 +82,14 @@ export function matchesFilter(rec: CommandRecord, filter: CommandFilter): boolea
   return true
 }
 
-export function matchesQuery(rec: CommandRecord, q: string, program: string = programOf(rec)): boolean {
+export function matchesQuery(rec: CommandRecord, q: string, program: string | readonly string[] = programOf(rec)): boolean {
   if (q === '') return true
   const needle = q.toLowerCase()
-  if (rec.cmd.toLowerCase().includes(needle)) return true
-  if (rec.description !== undefined && rec.description.toLowerCase().includes(needle)) return true
-  if (rec.cwd !== undefined && rec.cwd.toLowerCase().includes(needle)) return true
-  return program.toLowerCase().includes(needle)
+  if ((rec.cmd ?? '').toLowerCase().includes(needle)) return true
+  if (rec.description?.toLowerCase().includes(needle)) return true
+  if (rec.cwd?.toLowerCase().includes(needle)) return true
+  const programs = typeof program === 'string' ? [program] : program
+  return programs.some(name => name.toLowerCase().includes(needle))
 }
 
 export function byLatest(a: CommandRecord, b: CommandRecord): number {
@@ -107,8 +100,6 @@ export function bySlowest(a: CommandRecord, b: CommandRecord): number {
   return (durationOf(b) ?? -1) - (durationOf(a) ?? -1) || byLatest(a, b)
 }
 
-/** The title tally's fallback when the host serves no whole-log stats (a pre-field row): count the retained list.
- * Mirrors the host's tally moments: runs/failed/ms settle at the terminal transition, background at the flag. */
 export function tallyOfCommands(records: readonly CommandRecord[]): CommandStats {
   const stats: CommandStats = { runs: 0, failed: 0, ms: 0, bg: 0 }
   for (const rec of records) {
@@ -122,39 +113,43 @@ export function tallyOfCommands(records: readonly CommandRecord[]): CommandStats
   return stats
 }
 
-/** A record's program identity for the rail: the shell head word (dialect-aware), the tool itself for code programs. */
 export function programOf(rec: CommandRecord): string {
-  if (rec.tool === 'bash' || rec.tool === 'pwsh') {
-    const head = headProgramOf(rec.cmd, rec.tool)
-    return head === '' ? (rec.tool === 'pwsh' ? 'pwsh' : 'shell') : head
-  }
-  return rec.tool
+  const tool = commandTool(rec.tool)
+  return tool === null ? rec.tool : programOfCommand(tool, rec.cmd ?? '')
 }
 
-export interface ProgramCount {
+interface ProgramCount {
   name: string
   n: number
+  runs: number
 }
 
-/** The rail's program ranking over the RETAINED list (the floor note already scopes a trimmed log): every program,
- * most-run first with a stable name tie-break. */
 export function programsOf(views: readonly CommandView[]): ProgramCount[] {
-  const counts = new Map<string, number>()
-  for (const view of views) counts.set(view.program, (counts.get(view.program) ?? 0) + 1)
+  const counts = new Map<string, { n: number; runs: number }>()
+  for (const view of views) {
+    const seen = new Set<string>()
+    for (const name of view.programs) {
+      let count = counts.get(name)
+      if (count === undefined) {
+        count = { n: 0, runs: 0 }
+        counts.set(name, count)
+      }
+      count.n++
+      if (!seen.has(name)) {
+        count.runs++
+        seen.add(name)
+      }
+    }
+  }
   return [...counts.entries()]
-    .map(([name, n]) => ({ name, n }))
+    .map(([name, count]) => ({ name, ...count }))
     .sort((a, b) => (b.n - a.n) || (a.name < b.name ? -1 : 1))
 }
 
-/** The rail's Attention facts over the retained list; each key drives a list lens in the card. */
-export interface CommandAttention {
-  /** The slowest settled run (only when it crossed the second mark). */
+interface CommandAttention {
   slowest?: { cmd: string; ms: number }
-  /** The program with the most failed/killed runs. */
   failing?: { program: string; count: number }
-  /** The most repeated exact command. */
   repeats?: { cmd: string; count: number }
-  /** Background dispatches in the list. */
   background?: number
 }
 
@@ -168,13 +163,13 @@ export function attentionOf(views: readonly CommandView[]): CommandAttention {
     const rec = view.rec
     const d = durationOf(rec)
     if (rec.status !== 'running' && d !== undefined && d >= 1000 && (slowest === undefined || d > slowest.ms)) {
-      slowest = { cmd: rec.cmd, ms: d }
+      slowest = { cmd: rec.cmd ?? '', ms: d }
     }
     if (rec.status === 'failed' || rec.status === 'killed') {
-      failByProgram.set(view.program, (failByProgram.get(view.program) ?? 0) + 1)
+      for (const program of new Set(view.programs)) failByProgram.set(program, (failByProgram.get(program) ?? 0) + 1)
     }
     if (rec.background === true) background++
-    if (rec.status !== 'running') repeats.set(rec.cmd, (repeats.get(rec.cmd) ?? 0) + 1)
+    if (rec.status !== 'running') repeats.set(rec.cmd ?? '', (repeats.get(rec.cmd ?? '') ?? 0) + 1)
   }
   if (slowest !== undefined) out.slowest = slowest
   let failing: { program: string; count: number } | undefined

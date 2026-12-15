@@ -27,7 +27,7 @@ export function typeOf(p: ParamSchema): string {
     const items = p.items
     if (items !== null && typeof items === 'object') {
       const inner = typeOf(items)
-      return 'array<' + inner + '>'
+      return `array<${inner}>`
     }
     return 'array'
   }
@@ -39,7 +39,7 @@ export function typeOf(p: ParamSchema): string {
       }
     }
     if (Array.isArray(p.enum) && p.enum.length > 0) {
-      return t + ' (enum)'
+      return `${t} (enum)`
     }
     return t
   }
@@ -47,8 +47,6 @@ export function typeOf(p: ParamSchema): string {
   return 'unknown'
 }
 
-/** Parameter schemas nest under `parameters`, `input_schema`, or `inputSchema` (producer-dependent), or bare when
- * `type === 'object'`. */
 export function paramsOf(schema: unknown): ParamSchema | null {
   if (schema === null || typeof schema !== 'object') return null
   const s = schema as Record<string, unknown>
@@ -62,4 +60,3 @@ export function paramsOf(schema: unknown): ParamSchema | null {
   }
   return null
 }
-

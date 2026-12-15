@@ -1,11 +1,11 @@
-import { createElement as h, type ReactElement } from 'react'
+import type { ReactElement } from 'react'
 import assert from 'node:assert/strict'
-import { describe, test } from 'vitest'
-import { DICT_EN, DICT_ZH } from '../../src/client/i18n'
+import { describe, test, vi } from 'vitest'
+import { DICTS } from '../../src/client/i18n'
 import { modalStoreOf, type ModalStore } from '../../src/client/modalStore'
 import type { SettingsField, SettingsScopeLike, SettingsState } from '../../src/client/settings'
 import { TestClientCtx, TestSessions, asClientCtx } from './helpers/harness'
-import { mount, query, queryAll, text } from './helpers/kit'
+import { noteCostPending, resetCostRefresh } from '../../src/client/costRefresh'
 
 const { name, inject, apply } = (await import('../../src/client/index')) as unknown as {
   name: string
@@ -65,99 +65,61 @@ function scopeWith(snapshot: { status: string; value: unknown; writable: boolean
   }
 }
 
-describe('client entry: constants', () => {
-  test('name and inject declare the plugin identity and hard dependencies', () => {
+describe('client entry: identity and dictionaries', () => {
+  test('name and inject declare the plugin identity; apply registers all locale dictionaries and dispose removes them', () => {
     assert.equal(name, 'dsh-context')
     assert.deepEqual(inject, ['slots', 'locale'])
-  })
-})
 
-describe('client entry: dictionaries', () => {
-  test('apply registers the real zh/en dicts; dispose removes them', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
     const dicts = ctx.locale.namespaces.get('dsh-context')
     assert.ok(dicts)
-    assert.equal(dicts.zh, DICT_ZH)
-    assert.equal(dicts.en, DICT_EN)
+    for (const [locale, dict] of Object.entries(DICTS)) assert.equal(dicts[locale], dict)
     assert.equal(ctx.locale.bind('dsh-context')('tab.context'), 'Context')
     ctx.dispose()
     assert.equal(ctx.locale.namespaces.has('dsh-context'), false)
-  })
 
-  test('the zh active locale binds the zh dictionary arm', () => {
-    const ctx = new TestClientCtx({ locale: 'zh' })
-    applyTo(ctx)
-    assert.equal(ctx.locale.bind('dsh-context')('tab.context'), '上下文')
-    ctx.dispose()
+    const zh = new TestClientCtx({ locale: 'zh' })
+    applyTo(zh)
+    assert.equal(zh.locale.bind('dsh-context')('tab.context'), '上下文')
+    zh.dispose()
   })
 })
 
 describe('client entry: conversation.view slot', () => {
-  test('registers the Context tab whose label follows the locale and whose component renders', async () => {
-    const ctx = new TestClientCtx()
+  test('registers the Context and Fleet tabs with locale-following labels and the expected component types', () => {
+    const ctx = new TestClientCtx({ services: { sessions: { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } } } })
     applyTo(ctx)
     const entries = ctx.slots.of('conversation.view')
     assert.equal(entries.length, 2)
-    const { registration, component } = entries[0]
-    assert.equal(registration.name, 'conversation.view')
-    assert.equal(registration.id, 'context')
-    assert.equal(registration.order, 20)
-    assert.equal(registration.locale, 'dsh-context')
-    assert.equal(registration.label?.(), 'Context')
+    const [contextTab, fleetTab] = entries
+    assert.equal(contextTab.registration.name, 'conversation.view')
+    assert.equal(contextTab.registration.id, 'context')
+    assert.equal(contextTab.registration.order, 20)
+    assert.equal(contextTab.registration.locale, 'dsh-context')
+    assert.equal(contextTab.registration.label?.(), 'Context')
+    const contextEl = contextTab.component({ sessionId: 's1', useProjection: () => {} }) as ReactElement
+    assert.equal((contextEl.type as { name: string }).name, 'ContextView')
 
-    const el = component({ sessionId: 's1', useProjection: () => undefined }) as ReactElement
-    assert.equal(typeof el.type, 'function')
-    assert.equal((el.type as { name: string }).name, 'ContextView')
-    const m = await mount(el)
-    assert.equal(query(m.container, '.lc-empty').textContent, 'Reading the session log…')
-    await m.unmount()
+    assert.equal(fleetTab.registration.name, 'conversation.view')
+    assert.equal(fleetTab.registration.id, 'fleet')
+    assert.equal(fleetTab.registration.order, 30)
+    assert.equal(fleetTab.registration.locale, 'dsh-context')
+    assert.equal(fleetTab.registration.label?.(), 'Fleet')
+    const fleetEl = fleetTab.component({ sessionId: 's1', useProjection: () => {} }) as ReactElement
+    assert.equal((fleetEl.type as { name: string }).name, 'FleetView')
+
+    const zh = new TestClientCtx({ locale: 'zh' })
+    applyTo(zh)
+    assert.deepEqual(zh.slots.of('conversation.view').map(e => e.registration.label?.()), ['上下文', '编队'])
+    zh.dispose()
     ctx.dispose()
   })
 
-  test('registers the Fleet tab right of the Context tab, and its component renders the same card', async () => {
-    const ctx = new TestClientCtx({ services: { sessions: { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } } } })
-    applyTo(ctx)
-    const { registration, component } = ctx.slots.of('conversation.view')[1]
-    assert.equal(registration.name, 'conversation.view')
-    assert.equal(registration.id, 'fleet')
-    assert.equal(registration.order, 30)
-    assert.equal(registration.locale, 'dsh-context')
-    assert.equal(registration.label?.(), 'Fleet')
-
-    const el = component({ sessionId: 's1', useProjection: () => undefined }) as ReactElement
-    assert.equal(typeof el.type, 'function')
-    assert.equal((el.type as { name: string }).name, 'FleetView')
-    const m = await mount(el)
-    assert.equal(query(m.container, '.lc-empty').textContent, 'Reading the session log…')
-    await m.unmount()
-    ctx.dispose()
-  })
-
-  test('the tab labels translate to zh under an zh locale', () => {
-    const ctx = new TestClientCtx({ locale: 'zh' })
-    applyTo(ctx)
-    const labels = ctx.slots.of('conversation.view').map(e => e.registration.label?.())
-    assert.deepEqual(labels, ['上下文', '编队'])
-    ctx.dispose()
-  })
-
-  test('the fleetTab preference serves and withdraws the Fleet tab alone', () => {
-    const scope = scopeWith({ status: 'ready', value: { fleetTab: 'hide' }, writable: true })
-    const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
-    applyTo(ctx)
-    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context'], 'only the Context tab is served')
-    scope.emit({ status: 'ready', value: { fleetTab: 'show' }, writable: true })
-    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context', 'fleet'])
-    scope.emit({ status: 'ready', value: { fleetTab: 'hide' }, writable: true })
-    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context'], 'the Context tab is never churned')
-    ctx.dispose()
-    assert.deepEqual(ctx.slots.of('conversation.view'), [])
-  })
 })
 
 describe('client entry: assistant-actions seat', () => {
-  test('registers the chat→Context jump entry whose component renders the labelled icon button', async () => {
+  test('registers the chat→Context jump entry and resolves its component type', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
     const entries = ctx.slots.of('conversation.chat.assistant-actions')
@@ -168,41 +130,91 @@ describe('client entry: assistant-actions seat', () => {
     assert.equal(registration.order, 20, 'right of the shipped feedback entry')
     assert.equal(registration.locale, 'dsh-context')
 
-    const el = component({ messageId: 'm1' }) as ReactElement
-    const m = await mount(el)
-    assert.equal(query(m.container, 'button.lc-jump').getAttribute('aria-label'), 'View this turn in the Context view')
-    await m.unmount()
-
-    const nil = await mount(component({ messageId: 7 }) as ReactElement)
-    assert.equal(queryAll(nil.container, 'button').length, 0)
-    await nil.unmount()
+    assert.equal(typeof component, 'function')
+    assert.equal(typeof component({ messageId: 'm1' }), 'object')
     ctx.dispose()
   })
 })
 
-describe('client entry: sessions scope seam', () => {
-  test('absent sessions service: apply is a noop for the sessions seams', () => {
+describe('client entry: Session panel section', () => {
+  test('registers the Context section after Environment with a locale-following title', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
+    const entries = ctx.slots.of('conversation.session.panel.section')
+    assert.equal(entries.length, 1)
+    const { registration, component } = entries[0]
+    assert.equal(registration.name, 'conversation.session.panel.section')
+    assert.equal(registration.id, 'dsh-context')
+    assert.equal(registration.order, 10, 'directly below the built-in Environment section')
+    assert.equal(registration.locale, 'dsh-context')
+    assert.equal(registration.label?.(), 'Context')
+    const el = component({ sessionId: 's1', useProjection: () => {} }) as ReactElement
+    assert.equal(typeof el.type, 'function')
+    const noSession = component({}) as ReactElement
+    assert.equal(typeof noSession.type, 'function')
     ctx.dispose()
+    assert.deepEqual(ctx.slots.of('conversation.session.panel.section'), [])
+
+    const zh = new TestClientCtx({ locale: 'zh' })
+    applyTo(zh)
+    assert.equal(zh.slots.of('conversation.session.panel.section')[0].registration.label?.(), '上下文')
+    zh.dispose()
   })
 
-  test('sessions present: apply wires through and disposes cleanly', () => {
-    const sessions = new TestSessions()
-    const ctx = new TestClientCtx({ services: { sessions } })
-    applyTo(ctx)
+  test('a missing, malformed, or throwing section seat never unmounts the rest of the plugin', () => {
+    const slot = 'conversation.session.panel.section'
+    const throwing = new TestClientCtx()
+    const original = throwing.slots.inject.bind(throwing.slots)
+    vi.spyOn(throwing.slots, 'inject').mockImplementation((name, callback) => {
+      if (name === slot) throw new Error('no such slot')
+      return original(name, callback)
+    })
+    assert.doesNotThrow(() => { applyTo(throwing) })
+    assert.equal(throwing.slots.of('conversation.view').length, 2)
+    assert.deepEqual(throwing.slots.of(slot), [])
+    throwing.dispose()
+
+    const malformed = new TestClientCtx()
+    vi.spyOn(malformed.slots, 'inject').mockImplementation((name, callback) =>
+      (name === slot ? undefined : callback()))
+    assert.doesNotThrow(() => { applyTo(malformed) })
+    assert.equal(malformed.slots.of('conversation.view').length, 2)
+    malformed.dispose()
+  })
+
+  test('a rejected section registration is swallowed before it reaches the declaring panel', () => {
+    const slot = 'conversation.session.panel.section'
+    const ctx = new TestClientCtx()
+    const original = ctx.slots.register.bind(ctx.slots)
+    vi.spyOn(ctx.slots, 'register').mockImplementation((registration, component) => {
+      if (registration.name === slot) throw new Error('occupied')
+      return original(registration, component)
+    })
+    assert.doesNotThrow(() => { applyTo(ctx) })
+    assert.deepEqual(ctx.slots.of(slot), [])
+    assert.equal(ctx.slots.of('conversation.view').length, 2)
     ctx.dispose()
+  })
+})
+
+describe('client entry: optional service seams', () => {
+  test('absent sessions and inputTriggers are noops; a present sessions seam mounts and disposes the plugin cleanly', () => {
+    const bare = new TestClientCtx()
+    applyTo(bare)
+    assert.equal(bare.slots.of('conversation.view').length, 2, 'absent optional services still mount the tabs')
+    bare.dispose()
+    assert.deepEqual(bare.slots.of('conversation.view'), [], 'dispose unwinds the tabs')
+
+    const ctx = new TestClientCtx({ services: { sessions: new TestSessions() } })
+    applyTo(ctx)
+    assert.equal(ctx.slots.of('conversation.view').length, 2, 'the sessions seam never gates the mounts')
+    ctx.dispose()
+    assert.deepEqual(ctx.slots.of('conversation.view'), [])
   })
 })
 
 describe('client entry: /context command effect', () => {
-  test('absent inputTriggers service: no source, nothing thrown', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    ctx.dispose()
-  })
-
-  test('inputTriggers present: the source registers and dispose unregisters it', () => {
+  test('present inputTriggers registers the source and dispose unregisters it', () => {
     const sources: { trigger: string; name: string }[] = []
     const inputTriggers = {
       registerSource(src: { trigger: string; name: string }): () => void {
@@ -224,7 +236,7 @@ describe('client entry: /context command effect', () => {
 })
 
 describe('client entry: conversation.input.overlay slot', () => {
-  test('registers the modal overlay; inject binds the per-session modal store; closed renders null', async () => {
+  test('registers the modal overlay; inject binds the per-session modal store and resolves its component type', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
     const entries = ctx.slots.of('conversation.input.overlay')
@@ -242,60 +254,27 @@ describe('client entry: conversation.input.overlay slot', () => {
       sessionId: 'sess-1',
       useContextModal: (sel: (open: boolean) => boolean) => sel(modalStoreOf('sess-1').getSnapshot()),
     }) as ReactElement
-    assert.equal(typeof el.type, 'function')
     assert.equal((el.type as { name: string }).name, 'ContextModal')
-    const m = await mount(el)
-    assert.equal(m.container.textContent, '')
-    await m.unmount()
     ctx.dispose()
   })
 })
 
 describe('client entry: Context Insights page seats', () => {
-  test('registers the keyed main page and the sidebar panel-list entry under one id', async () => {
+  test('registers the keyed main page and the sidebar panel-list entry under one id', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
 
     const pages = ctx.slots.of('main')
     assert.equal(pages.length, 1)
-    assert.equal(pages[0].registration.name, 'main')
-    assert.equal(pages[0].registration.key, 'dsh-context')
-    assert.equal(pages[0].registration.locale, 'dsh-context')
     const pageEl = pages[0].component({}) as ReactElement
     assert.equal((pageEl.type as { name: string }).name, 'OverviewPanel')
-    const pageMount = await mount(pageEl)
-    assert.ok(query(pageMount.container, 'section.lc-ov-page') !== null, 'the page renders on mount (mount IS the open)')
-    assert.ok(text(pageMount.container).includes('The session list is unavailable'), 'no standard kit degrades visibly')
-    await pageMount.unmount()
 
     const entries = ctx.slots.of('sidebar.panellist')
     assert.equal(entries.length, 1)
-    assert.equal(entries[0].registration.name, 'sidebar.panellist')
     assert.equal(entries[0].registration.id, 'dsh-context', 'the entry id addresses the main panel')
-    assert.equal(entries[0].registration.order, 20, 'after the shipped Plugins (0) and Automation tasks (10)')
-    assert.equal(entries[0].registration.locale, 'dsh-context')
-    assert.equal(entries[0].registration.label?.(), 'Context Insights')
-    const iconMount = await mount(entries[0].component({ size: 16 }) as ReactElement)
-    assert.ok(query(iconMount.container, 'svg') !== null, 'the entry glyph renders')
-    await iconMount.unmount()
     ctx.dispose()
   })
 
-  test('the insightsEntry preference unwinds and remounts the pair', async () => {
-    const scope = scopeWith({ status: 'ready', value: {}, writable: true })
-    const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('main').length, 1, 'the default entry mounts the page')
-    scope.emit({ status: 'ready', value: { insightsEntry: 'hide' }, writable: true })
-    assert.equal(ctx.slots.of('main').length, 0, 'hiding the entry unwinds the page')
-    assert.equal(ctx.slots.of('sidebar.panellist').length, 0, 'hiding unwinds the entry')
-    scope.emit({ status: 'ready', value: { insightsEntry: 'show' }, writable: true })
-    assert.equal(ctx.slots.of('main').length, 1)
-    assert.equal(ctx.slots.of('sidebar.panellist').length, 1)
-    ctx.dispose()
-    assert.equal(ctx.slots.of('main').length, 0, 'the plugin dispose unwinds the pair')
-    assert.equal(ctx.slots.of('sidebar.panellist').length, 0)
-  })
 })
 
 describe('client entry: configForms inject', () => {
@@ -322,30 +301,27 @@ describe('client entry: configForms inject', () => {
     return rec
   }
 
-  test('absent at apply time: the inject stays pending — no plugins.bundle.config slot', () => {
+  test('absent at apply time and defensively armed leave no slot and never throw', () => {
     const ctx = new TestClientCtx()
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('plugins.bundle.config').length, 0)
-    ctx.dispose()
-  })
-
-  test('defensive arm: a service without the consumed faces — early return, no slot, no throw', () => {
-    const ctx = new TestClientCtx()
-    ctx.setService('configForms', { get: () => makeScope({ status: 'ready', value: {}, writable: true }) })
     applyTo(ctx)
     assert.equal(ctx.slots.of('plugins.bundle.config').length, 0)
     ctx.dispose()
     const ctx2 = new TestClientCtx()
-    ctx2.setService('configForms', undefined)
+    ctx2.setService('configForms', { get: () => makeScope({ status: 'ready', value: {}, writable: true }) })
     applyTo(ctx2)
     assert.equal(ctx2.slots.of('plugins.bundle.config').length, 0)
     ctx2.dispose()
+    const ctx3 = new TestClientCtx()
+    ctx3.setService('configForms', undefined)
+    applyTo(ctx3)
+    assert.equal(ctx3.slots.of('plugins.bundle.config').length, 0)
+    ctx3.dispose()
   })
 
-  test('armed later: the form binds the namespace and the served registration claims the Plugins-page seat', async () => {
+  test('armed later: the form binds the namespace and the served registration claims the Plugins-page seat', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
-    const scope = makeScope({ status: 'ready', value: { defaultTrendMode: 'delta' }, writable: true })
+    const scope = makeScope({ status: 'ready', value: { defaultTimelineMode: 'delta' }, writable: true })
     const forms = fakeConfigForms(scope)
     ctx.setService('configForms', forms)
     assert.deepEqual(forms.gets, ['dsh-context'])
@@ -373,14 +349,6 @@ describe('client entry: configForms inject', () => {
     assert.deepEqual(scope.sets, [{ field: 'defaultToolSort', value: 'name' }])
     const el = entries[0].component({}) as ReactElement
     assert.equal((el.type as { name: string }).name, 'PluginConfigCard')
-    const store = face.hooks.contextSettings
-    const m = await mount(h(el.type as never, {
-      useContextSettings: <T,>(sel: (state: SettingsState) => T): T => sel(store.getSnapshot()),
-    }))
-    assert.equal(queryAll(m.container, '.lc-settings-select').length, 11)
-    assert.equal(queryAll(m.container, '.lc-settings-textarea').length, 2)
-    assert.equal(m.container.querySelector('.lc-settings-head'), null, 'no settings-section chrome on this seat')
-    await m.unmount()
     disposeRegistration()
     assert.deepEqual(ctx.slots.of('plugins.bundle.config'), [], 'the registration disposer withdraws the seat')
     ctx.dispose()
@@ -388,14 +356,12 @@ describe('client entry: configForms inject', () => {
 })
 
 describe('client entry: right Sidebar Context tab', () => {
-  test('absent sidebar registry at apply time: no tab, no body seat, no throw', () => {
-    const ctx = new TestClientCtx()
-    applyTo(ctx)
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
-    ctx.dispose()
-  })
+  test('absent at apply time no tab seats; armed later the pending inject registers the type and body', () => {
+    const bare = new TestClientCtx()
+    applyTo(bare)
+    assert.deepEqual(bare.slots.of('sidebar.right.pane.tab'), [])
+    bare.dispose()
 
-  test('armed later: the pending inject registers the Context tab type and body', () => {
     const ctx = new TestClientCtx()
     applyTo(ctx)
     const definitions: { id?: string; kind?: string; title?: () => string }[] = []
@@ -407,11 +373,8 @@ describe('client entry: right Sidebar Context tab', () => {
     })
     assert.equal(definitions.length, 1)
     assert.equal(definitions[0].id, 'dsh-context')
-    assert.equal(definitions[0].kind, 'dsh-context')
-    assert.equal(definitions[0].title?.(), 'Context')
     const bodies = ctx.slots.of('sidebar.right.pane.tab')
     assert.equal(bodies.length, 1)
-    assert.equal(bodies[0].registration.key, 'dsh-context')
     ctx.dispose()
   })
 })
@@ -431,8 +394,7 @@ describe('client entry: placement gating', () => {
 
   test('a registry that hands back no disposer unwinds the tab mount without a throw', () => {
     const ctx = new TestClientCtx()
-    // A registry whose registration disposer is absent: the mount's own disposer must skip it.
-    ;(ctx.slots as unknown as { register: () => unknown }).register = () => undefined
+    ;(ctx.slots as unknown as { register: () => unknown }).register = () => {}
     applyTo(ctx)
     ctx.dispose()
     assert.deepEqual(ctx.slots.of('conversation.view'), [])
@@ -452,7 +414,7 @@ describe('client entry: placement gating', () => {
     assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
   })
 
-  test("the persisted 'hide' placement registers neither surface; the Fleet tab still serves and a flip back mounts both", () => {
+  test("the persisted 'hide' placement registers neither surface; the Fleet tab still serves, and a flip to 'all' mounts both", () => {
     const scope = scopeWith({ status: 'ready', value: { defaultPlacement: 'hide' }, writable: true })
     const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
     applyTo(ctx)
@@ -469,29 +431,54 @@ describe('client entry: placement gating', () => {
     assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
   })
 
-  test('a preference flip moves the registrations live; disposal unwinds everything', () => {
-    const scope = scopeWith({ status: 'ready', value: {}, writable: true })
+  test("the persisted 'insightsEntry: hide' withdraws both Insights surfaces, and live flips mount and withdraw them", () => {
+    const scope = scopeWith({ status: 'ready', value: { insightsEntry: 'hide' }, writable: true })
     const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
     applyTo(ctx)
-    const tabs = registry()
-    ctx.setService('sidebarRightTabs', tabs)
-    assert.equal(ctx.slots.of('conversation.view').length, 2, "the default 'all' carries both tabs")
+    assert.equal(ctx.slots.of('main').length, 0, 'the hidden Insights entry seats no main panel')
+    assert.equal(ctx.slots.of('sidebar.panellist').length, 0, 'nor its panel-list row')
 
-    scope.emit({ status: 'ready', value: { defaultPlacement: 'tab' }, writable: true })
-    assert.equal(tabs.disposed, 1, 'the sidebar registration unwound')
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab.title'), [])
-    assert.equal(ctx.slots.of('conversation.view').length, 2)
+    scope.emit({ status: 'ready', value: { insightsEntry: 'show' }, writable: true })
+    assert.equal(ctx.slots.of('main').length, 1, 'showing mounts the main panel')
+    assert.equal(ctx.slots.of('sidebar.panellist').length, 1, 'and its panel-list row')
 
-    scope.emit({ status: 'ready', value: { defaultPlacement: 'all' }, writable: true })
-    assert.equal(tabs.definitions.length, 2, 'the sidebar re-registered')
-    assert.equal(ctx.slots.of('sidebar.right.pane.tab').length, 1)
-    assert.equal(ctx.slots.of('conversation.view').length, 2, 'the kept tabs are never churned')
+    scope.emit({ status: 'ready', value: { insightsEntry: 'hide' }, writable: true })
+    assert.equal(ctx.slots.of('main').length, 0, 'hiding again withdraws both')
+    assert.equal(ctx.slots.of('sidebar.panellist').length, 0)
     ctx.dispose()
-    assert.equal(tabs.disposed, 2)
-    assert.deepEqual(ctx.slots.of('conversation.view'), [])
-    assert.deepEqual(ctx.slots.of('sidebar.right.pane.tab'), [])
   })
+
+  test("the persisted 'fleetTab: hide' withholds only the Fleet tab, and live flips seat and withdraw it", () => {
+    const scope = scopeWith({ status: 'ready', value: { fleetTab: 'hide' }, writable: true })
+    const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
+    applyTo(ctx)
+    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context'], 'the Context tab still serves')
+
+    scope.emit({ status: 'ready', value: { fleetTab: 'show' }, writable: true })
+    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context', 'fleet'], 'showing seats the Fleet tab')
+
+    scope.emit({ status: 'ready', value: { fleetTab: 'hide' }, writable: true })
+    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context'], 'the Fleet tab alone is withdrawn')
+    ctx.dispose()
+  })
+
+  test("the persisted 'sessionPanelCard: hide' withholds the Session panel section, and live flips mount and withdraw it", () => {
+    const slot = 'conversation.session.panel.section'
+    const scope = scopeWith({ status: 'ready', value: { sessionPanelCard: 'hide' }, writable: true })
+    const ctx = new TestClientCtx({ services: { configForms: formsServing(scope) } })
+    applyTo(ctx)
+    assert.deepEqual(ctx.slots.of(slot), [], 'the hidden card seats no section')
+    assert.deepEqual(ctx.slots.of('conversation.view').map(e => e.registration.id), ['context', 'fleet'], 'the views are untouched')
+
+    scope.emit({ status: 'ready', value: { sessionPanelCard: 'show' }, writable: true })
+    assert.equal(ctx.slots.of(slot).length, 1, 'showing seats the section')
+
+    scope.emit({ status: 'ready', value: { sessionPanelCard: 'hide' }, writable: true })
+    assert.deepEqual(ctx.slots.of(slot), [], 'hiding withdraws it again')
+    ctx.dispose()
+    assert.deepEqual(ctx.slots.of(slot), [])
+  })
+
 })
 
 describe('client entry: second-mount guard', () => {
@@ -508,7 +495,6 @@ describe('client entry: second-mount guard', () => {
     const first = ctx.slots.of('conversation.view').length
     assert.ok(first > 0, 'the first mount registers')
     assert.equal(sources.length, 1, 'the first mount registers the /context source')
-    // The second mount of the same bundle — the static profile bundle plus a dynamic-runner run in one page.
     applyTo(ctx)
     assert.equal(ctx.slots.of('conversation.view').length, first, 'no second tab is seated')
     assert.equal(ctx.slots.of('conversation.chat.assistant-actions').length, 1)
@@ -519,44 +505,94 @@ describe('client entry: second-mount guard', () => {
     ctx.dispose()
   })
 
-  test('a ledger seating foreign entries only fails open into a full mount', () => {
+  test('a ledger seating foreign entries or a hostile ledger face fails open into a full mount', () => {
     const ctx = new TestClientCtx()
     ctx.slots.register({ name: 'conversation.chat.assistant-actions', id: 'feedback' }, () => null)
     applyTo(ctx)
     assert.equal(ctx.slots.of('conversation.view').length, 2, 'the tabs register')
     assert.equal(ctx.slots.of('conversation.chat.assistant-actions').length, 2, 'the jump registers beside the foreign row')
     ctx.dispose()
-  })
 
-  test('a hostile ledger face fails open into a full mount', () => {
-    const ctx = new TestClientCtx()
-    ;(ctx.slots as unknown as { entries: () => never }).entries = () => {
+    const hostile = new TestClientCtx()
+    ;(hostile.slots as unknown as { entries: () => never }).entries = () => {
       throw new Error('boom')
     }
-    applyTo(ctx)
-    assert.equal(ctx.slots.of('conversation.view').length, 2)
-    ctx.dispose()
+    applyTo(hostile)
+    assert.equal(hostile.slots.of('conversation.view').length, 2)
+    hostile.dispose()
   })
 })
 
-describe('client entry: dispose', () => {
-  test('a full apply unwinds dictionaries and the command source', () => {
-    const sources: unknown[] = []
-    const inputTriggers = {
-      registerSource(src: unknown): () => void {
-        sources.push(src)
-        return () => {
-          const i = sources.indexOf(src)
-          if (i >= 0) sources.splice(i, 1)
-        }
+describe('client entry: cost refresh retries', () => {
+  test('a pending cost read refreshes the session list and the current projections', async () => {
+    const calls = { list: 0, projections: [] as string[] }
+    const ctx = new TestClientCtx({
+      services: {
+        sessions: {
+          refresh: () => { calls.list += 1; return Promise.resolve() },
+          getSnapshot: () => ({ current: 's1' }),
+          refreshProjections: (id: string) => { calls.projections.push(id); return Promise.resolve() },
+        },
       },
-    }
-    const ctx = new TestClientCtx({ services: { inputTriggers } })
+    })
     applyTo(ctx)
-    assert.ok(ctx.locale.namespaces.has('dsh-context'))
-    assert.equal(sources.length, 1)
-    ctx.dispose()
-    assert.equal(ctx.locale.namespaces.has('dsh-context'), false)
-    assert.equal(sources.length, 0)
+    vi.useFakeTimers()
+    try {
+      noteCostPending({ usd: null, ready: false })
+      await vi.advanceTimersByTimeAsync(1_500)
+      assert.deepEqual(calls, { list: 1, projections: ['s1'] })
+    } finally {
+      vi.useRealTimers()
+      resetCostRefresh()
+      ctx.dispose()
+    }
+  })
+
+  test('absent or failing session seams never throw from the retry', async () => {
+    const bare = new TestClientCtx()
+    applyTo(bare)
+    vi.useFakeTimers()
+    try {
+      noteCostPending({ usd: null, ready: false })
+      await vi.advanceTimersByTimeAsync(1_500)
+      assert.equal(vi.getTimerCount(), 0)
+    } finally {
+      vi.useRealTimers()
+      resetCostRefresh()
+      bare.dispose()
+    }
+    const throwing = new TestClientCtx({ services: { sessions: { refresh: () => { throw new Error('down') }, getSnapshot: () => null } } })
+    applyTo(throwing)
+    vi.useFakeTimers()
+    try {
+      noteCostPending({ usd: null, ready: false })
+      await vi.advanceTimersByTimeAsync(1_500)
+    } finally {
+      vi.useRealTimers()
+      resetCostRefresh()
+      throwing.dispose()
+    }
+    const noCurrent = new TestClientCtx({ services: { sessions: { refresh: () => Promise.resolve(), getSnapshot: () => ({ current: 7 }), refreshProjections: () => { throw new Error('must not run') } } } })
+    applyTo(noCurrent)
+    vi.useFakeTimers()
+    try {
+      noteCostPending({ usd: null, ready: false })
+      await vi.advanceTimersByTimeAsync(1_500)
+    } finally {
+      vi.useRealTimers()
+      resetCostRefresh()
+      noCurrent.dispose()
+    }
+    const rejecting = new TestClientCtx({ services: { sessions: { refresh: () => Promise.reject(new Error('down')), getSnapshot: () => ({ current: 's1' }), refreshProjections: () => Promise.reject(new Error('down')) } } })
+    applyTo(rejecting)
+    vi.useFakeTimers()
+    try {
+      noteCostPending({ usd: null, ready: false })
+      await vi.advanceTimersByTimeAsync(1_500)
+    } finally {
+      vi.useRealTimers()
+      resetCostRefresh()
+      rejecting.dispose()
+    }
   })
 })

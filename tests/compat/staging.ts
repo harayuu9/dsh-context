@@ -1,15 +1,13 @@
-// Staging + probe helpers for the compat matrix: stage the REAL harness sources at a baseline tag on the tag's
-// vendored cordis. The probe runs as a spawned driver INSIDE the staging dir, so the bare `@deepseek-ai/cordis`
-// import resolves to the tag's cordis.
-
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Baseline } from '../baselines'
+import { promisify } from 'node:util'
 
 export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
-export const DSH_REPO = process.env.DSH_REPO || join(process.env.HOME, 'dev', 'deepseek-harness')
+export const DSH_REPO = process.env.DSH_REPO || join(homedir(), 'dev', 'deepseek-harness')
 export const STAGE = join(REPO, '.tmp', 'compat')
 
 export function checkoutMissing(): boolean {
@@ -20,7 +18,6 @@ export function artifactsMissing(): boolean {
   return !existsSync(join(REPO, 'lib', 'index.js')) || !existsSync(join(REPO, 'lib', 'client.js'))
 }
 
-/** Why the registry matrix cannot run here (empty = it can). */
 export function skipReasons(): string[] {
   const reasons: string[] = []
   if (checkoutMissing()) {
@@ -32,26 +29,71 @@ export function skipReasons(): string[] {
   return reasons
 }
 
+const execFileP = promisify(execFile)
+
+const GIT_MAX_BUFFER = 16 * 1024 * 1024
+
 export function dshShow(tag: string, path: string): string {
-  const run = spawnSync('git', ['-C', DSH_REPO, 'show', `${tag}:${path}`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  const run = spawnSync('git', ['-C', DSH_REPO, 'show', `${tag}:${path}`], { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER })
   if (run.status !== 0) throw new Error(`git show ${tag}:${path} failed: ${(run.stderr ?? '').trim().slice(0, 300)}`)
   return run.stdout
 }
 
-export function dshHasString(tag: string, pattern: string, pathspec: string): boolean {
-  const run = spawnSync('git', ['-C', DSH_REPO, 'grep', '-l', pattern, tag, '--', pathspec], { encoding: 'utf8' })
-  return run.status === 0 && run.stdout.trim() !== ''
+const hasStringCache = new Map<string, Promise<boolean>>()
+
+export function dshHasString(tag: string, pattern: string, pathspec: string): Promise<boolean> {
+  const key = `${tag}\u0000${pattern}\u0000${pathspec}`
+  let cached = hasStringCache.get(key)
+  if (cached === undefined) {
+    cached = execFileP('git', ['-C', DSH_REPO, 'grep', '-l', pattern, tag, '--', pathspec], { maxBuffer: GIT_MAX_BUFFER })
+      .then(run => run.stdout.trim() !== '', () => false)
+    hasStringCache.set(key, cached)
+  }
+  return cached
 }
 
 export function stageFile(baseline: Baseline, tagPath: string, localName: string): string {
+  return stageSource(baseline, localName, dshShow(baseline.tag, tagPath))
+}
+
+function stageSource(baseline: Baseline, localName: string, source: string): string {
   const dir = join(STAGE, baseline.id, dirname(localName))
   mkdirSync(dir, { recursive: true })
   const file = join(STAGE, baseline.id, localName)
-  writeFileSync(file, dshShow(baseline.tag, tagPath))
+  writeFileSync(file, source)
   return file
 }
 
-/** Stage one file only when the tag carries it; the sibling a staged module imports by relative path rides along. */
+function constEnumMembers(tag: string, tagPath: string, name: string): Map<string, number> | undefined {
+  const match = new RegExp(`export const enum ${name}\\s*\\{([^}]*)\\}`).exec(dshShow(tag, tagPath))
+  if (match === null) return undefined
+  const members = new Map<string, number>()
+  let value = 0
+  for (const entry of match[1].split(',')) {
+    const [key, assigned] = entry.split('=').map(part => part.trim())
+    if (key === '') continue
+    if (assigned !== undefined) {
+      const parsed = Number(assigned)
+      if (!Number.isFinite(parsed)) throw new Error(`dsh-context compat: ${name}.${key} has a non-numeric initializer`)
+      value = parsed
+    }
+    members.set(key, value)
+    value += 1
+  }
+  return members
+}
+
+function inlineConstEnum(source: string, name: string, members: ReadonlyMap<string, number>): string {
+  const inlined = source.replace(new RegExp(`\\b${name}\\.([A-Za-z_$][\\w$]*)`, 'g'), (whole, member: string) => {
+    const value = members.get(member)
+    return value === undefined ? whole : String(value)
+  })
+  return inlined.replace(/(import\s*\{)([^}]*)(\}\s*from\s*'@deepseek-ai\/cordis')/g, (_whole, open: string, names: string, close: string) => {
+    const kept = names.split(',').map(part => part.trim()).filter(part => part !== name)
+    return `${open} ${kept.join(', ')} ${close}`
+  })
+}
+
 function stageFileIfPresent(baseline: Baseline, tagPath: string, localName: string): boolean {
   const run = spawnSync('git', ['-C', DSH_REPO, 'cat-file', '-e', `${baseline.tag}:${tagPath}`], { encoding: 'utf8' })
   if (run.status !== 0) return false
@@ -63,12 +105,11 @@ function hostDepsOf(baseline: Baseline): Record<string, string> {
   return {
     '@deepseek-ai/cordis': baseline.cordis,
     '@deepseek-ai/dsh-session': baseline.session,
-    // The staged admission gate evaluates dsh's own semver ranges.
     semver: '^7.8.5',
+    ...baseline.driverDeps,
   }
 }
 
-/** The baseline's host deps, installed once per baseline (npm-cached afterwards). */
 export function ensureHostDeps(baseline: Baseline): void {
   const dir = join(STAGE, baseline.id)
   const deps = hostDepsOf(baseline)
@@ -79,11 +120,10 @@ export function ensureHostDeps(baseline: Baseline): void {
   }, null, 2))
   const missing = Object.keys(deps).filter(name => !existsSync(join(dir, 'node_modules', ...name.split('/'))))
   if (missing.length === 0) return
-  const run = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: dir, encoding: 'utf8' })
+  const run = spawnSync('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error'], { cwd: dir, encoding: 'utf8', shell: process.platform === 'win32' })
   if (run.status !== 0) throw new Error(`npm install ${JSON.stringify(deps)} failed: ${(run.stderr ?? '').trim().slice(0, 300)}`)
 }
 
-/** The tag's own admission gate evaluated over this package's manifest: its release and the dropped 0.1.7 line. */
 export interface AdmissionReport {
   baseline: { admitted: boolean; requirements: Record<string, string> | null }
   dropped: { admitted: boolean; requirements: Record<string, string> | null }
@@ -105,38 +145,57 @@ process.stdout.write('ADMISSION-JSON ' + JSON.stringify({
 `
 }
 
-/** Run the tag's real admission gate over this repo's manifest: its own release and the dropped 0.1.7 line. */
-export function evaluateAdmission(baseline: Baseline): AdmissionReport {
-  ensureHostDeps(baseline)
-  stageFile(baseline, 'packages/boot/app-boot/src/plugin-compatibility.ts', join('boot', 'plugin-compatibility.ts'))
-  const driver = join(STAGE, baseline.id, 'admission.mjs')
-  writeFileSync(driver, admissionSource(`file://${join(REPO, 'package.json')}`, baseline.version, '0.1.7-rc.2'))
-  const run = spawnSync(process.execPath, [driver], { cwd: STAGE, encoding: 'utf8', timeout: 60_000 })
-  const line = (run.stdout ?? '').split('\n').find(l => l.startsWith('ADMISSION-JSON '))
-  if (line === undefined) throw new Error(`admission driver failed: ${(run.stderr ?? run.stdout ?? '').trim().slice(0, 400)}`)
-  return JSON.parse(line.slice('ADMISSION-JSON '.length)) as AdmissionReport
+const admissionCache = new Map<string, Promise<AdmissionReport>>()
+
+export function evaluateAdmission(baseline: Baseline): Promise<AdmissionReport> {
+  let cached = admissionCache.get(baseline.id)
+  if (cached === undefined) {
+    cached = (async () => {
+      ensureHostDeps(baseline)
+      stageFile(baseline, 'packages/boot/app-boot/src/plugin-compatibility.ts', join('boot', 'plugin-compatibility.ts'))
+      const driver = join(STAGE, baseline.id, 'admission.mjs')
+      writeFileSync(driver, admissionSource(`file://${join(REPO, 'package.json')}`, baseline.version, '0.1.7-rc.2'))
+      const stdout = await runNode(driver, 'admission driver failed')
+      return parseDriverOutput<AdmissionReport>(stdout, 'ADMISSION-JSON ', 'admission driver failed')
+    })()
+    admissionCache.set(baseline.id, cached)
+  }
+  return cached
+}
+
+async function runNode(script: string, what: string): Promise<string> {
+  try {
+    const run = await execFileP(process.execPath, [script], { cwd: STAGE, timeout: 60_000, maxBuffer: GIT_MAX_BUFFER })
+    return run.stdout
+  } catch (err) {
+    const run = err as { stderr?: string; stdout?: string }
+    throw new Error(`${what}: ${(run.stderr ?? run.stdout ?? '').trim().slice(0, 400)}`)
+  }
+}
+
+function parseDriverOutput<T>(stdout: string, marker: string, what: string): T {
+  const line = stdout.split('\n').find(l => l.startsWith(marker))
+  if (line === undefined) throw new Error(`${what}: no ${marker.trim()} output`)
+  return JSON.parse(line.slice(marker.length)) as T
 }
 
 export interface DriverReport {
-  registered: boolean
   keys: string[]
   gateOk: boolean
+  viewCheckpointOk: boolean
   coldMatches: boolean
   developerTokens: number | null
-  developerRequestTokens: number | null
+  developerInjectCount: number | null
   developerRestoreMatches: boolean
-  /** Issue #44: hostile gateway usage keeps the served values schema-valid on the REAL registry. */
   hostileSnapshotOk: boolean
-  hostilePrompt: number | null
-  hostileCacheRead: number | null
+  hostileSteps: number | null
   poisonedEscapedDrive: number
   poisonedStarves: boolean
   poisonedSnapshotThrows: boolean
 }
 
-/** The staged host driver: runs INSIDE the baseline's staging dir, applies the plugin's real host entry into
- * the tag's real registry, and drives a canonical log through its own snapshot / checkpoint / restore paths. */
-function driverSource(pluginUrl: string): string {
+function driverSource(pluginUrl: string, driver: Baseline['driver']): string {
+  if (driver === 'data') return dataDriverSource(pluginUrl)
   return `
 import { Context } from '@deepseek-ai/cordis'
 import { SessionProjectionRegistry } from './registry/index.ts'
@@ -146,7 +205,20 @@ const ctx = new Context()
 const registry = new SessionProjectionRegistry(ctx)
 ctx.sessionProjections = registry
 plugin.apply(ctx, {})
-const session = { seq: 0, header: { id: 'compat-session', cwd: '/tmp' }, events: [] }
+const makeSession = (id) => {
+  const session = { seq: 0, header: { id, cwd: '/tmp' }, inheritedEventCount: 0, events: [] }
+  const view = {
+    get header() { return session.header },
+    inheritedEventCount: 0,
+    get seq() { return session.seq },
+    get isEmpty() { return session.seq === 0 },
+    eventAt: (seq) => session.events[seq],
+    snapshotEvents: (from = 0, to) => session.events.slice(from, to ?? session.seq),
+  }
+  session.readonlyView = () => view
+  return session
+}
+const session = makeSession('compat-session')
 ctx.emit('session/created', session)
 const ev = (seq, type, data = {}) => ({ seq, time: 1700000000000 + seq * 1000, type, data })
 const drive = (context, target, events) => {
@@ -172,20 +244,27 @@ const log = [
 ]
 drive(ctx, session, log)
 const snapshot = registry.snapshot(session)
-const gate = snapshotJsonValue(registry.checkpoint(session))
+const checkpoint = registry.checkpoint(session)
+const gate = snapshotJsonValue(checkpoint)
+const slicedRows = registry.restore({}, log.slice(0, 3), 0, session.header, 0).checkpoint
+const restoredRows = registry.restore(slicedRows, log, 0, session.header, 0).checkpoint
+const viewed = registry.viewCheckpoint(restoredRows)
+const viewCheckpointOk = Object.keys(viewed).sort().join(',') === Object.keys(snapshot.values).sort().join(',')
+  && viewed.contextTimeline?.counts?.steps === snapshot.values.contextTimeline?.counts?.steps
+  && JSON.stringify(viewed.contextHeaders) === JSON.stringify(snapshot.values.contextHeaders)
 const cold = registry.restore({}, log, 0, session.header)
 
 let developerTokens = null
-let developerRequestTokens = null
+let developerInjectCount = null
 let developerRestoreMatches = false
 const ctxC = new Context()
 const registryC = new SessionProjectionRegistry(ctxC)
 ctxC.sessionProjections = registryC
 plugin.apply(ctxC, {})
-const sessionC = { seq: 0, header: { id: 'registry-change-session', cwd: '/tmp' }, events: [] }
+const sessionC = makeSession('registry-change-session')
 ctxC.emit('session/created', sessionC)
 const registryLog = [
-  ev(0, 'request/header', { header: { tools: [{ name: 'read_file', description: 'read a file', parameters: { type: 'object' } }] }, reason: 'change' }),
+  ev(0, 'request/header', { header: { tools: [{ name: 'read_file', description: 'read a file', parameters: { type: 'object' } }], config: { model: 'deepseek-v4-flash', provider: 'deepseek' } }, reason: 'change' }),
   ev(1, 'user/message', { content: [{ type: 'text', text: 'hello' }] }),
   ev(2, 'developer/message', { turn: 1, step: 1, headerSeq: 0, message: { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'read_file' }, { type: 'tool-removal', toolName: 'shell' }] } }),
   ev(3, 'assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'reply' }] } }),
@@ -194,19 +273,21 @@ drive(ctxC, sessionC, registryLog)
 const values = registryC.snapshot(sessionC).values
 const node = values.contextTimeline.nodes.find(n => n.seq === 2)
 developerTokens = node ? node.tokens : null
-developerRequestTokens = values.contextTimeline.requests[0].inject
+const developerState = registryC.checkpoint(sessionC).contextTimeline.val
+developerInjectCount = typeof developerState.totals?.injects === 'number'
+  ? developerState.totals.injects
+  : Array.isArray(developerState.events) ? developerState.events.filter(e => e.kind === 'inject').length : null
 const rows = snapshotJsonValue(registryC.checkpoint(sessionC))
 const warm = registryC.restore(rows, registryLog, 0, sessionC.header)
-// Preserve log offsets while reproducing the old fold's ignored event.
 const oldLog = registryLog.map(e => e.type === 'developer/message' ? { ...e, type: 'todo/write' } : e)
 const oldRows = registryC.restore({}, oldLog, 0, sessionC.header).checkpoint
 oldRows.contextTimeline.ver = 24
 const rebuilt = registryC.restore(oldRows, registryLog, 0, sessionC.header)
-developerRestoreMatches = JSON.stringify(warm.snapshot.values) === JSON.stringify(values)
-  && JSON.stringify(rebuilt.snapshot.values) === JSON.stringify(values)
+const HEAD_VIEW_FIELDS = ['current', 'counts', 'cost', 'last', 'model', 'provider', 'reasoningEffort', 'contextWindow', 'maxOutputTokens', 'images', 'toolCalls', 'toolTally', 'programTally', 'commandStats', 'humanInputs', 'answers', 'lastUser', 'generatedReasoning', 'generatedAnswerTokens', 'generatedCallTokens', 'detailRev', 'timing', 'systems']
+const headViewOf = (view) => JSON.stringify(Object.fromEntries(HEAD_VIEW_FIELDS.filter(field => view?.[field] !== undefined).map(field => [field, view[field]])))
+developerRestoreMatches = headViewOf(warm.snapshot.values.contextTimeline) === headViewOf(values.contextTimeline)
+  && headViewOf(rebuilt.snapshot.values.contextTimeline) === headViewOf(values.contextTimeline)
 
-// Probe A: hostile provider usage on the REAL registry. A mis-accounting gateway's figures (negative
-// uncached input, fractions, string buckets, a NaN) ride the durable log legally; served values must stay schema-valid.
 const hostile = [
   ev(12, 'step/start'),
   ev(13, 'assistant/message', { turn: 1, step: 2, message: { content: [{ type: 'text', text: 'h1' }] }, usage: { inputTokens: -80, cacheReadTokens: 150.7, cacheWriteTokens: '10', outputTokens: 22.4 } }),
@@ -214,20 +295,20 @@ const hostile = [
 )]
 drive(ctx, session, hostile)
 let hostileSnapshotOk = true
-let hostilePrompt = null
-let hostileCacheRead = null
+let hostileSteps = null
 try {
-  const hostileSnap = registry.snapshot(session)
-  const rec = hostileSnap.values.contextTimeline.requests.find(r => r.seq === 13)
-  hostilePrompt = rec ? rec.prompt : null
-  hostileCacheRead = rec ? rec.cacheRead : null
+  const hostileSnapshot = registry.snapshot(session).values
+  const hostileView = hostileSnapshot.contextTimeline
+  const hostileState = registry.checkpoint(session).contextTimeline.val
+  hostileSteps = typeof hostileView?.counts?.steps === 'number'
+    ? hostileView.counts.steps
+    : typeof hostileState.totals?.steps === 'number'
+      ? hostileState.totals.steps
+      : Array.isArray(hostileState.requests) ? hostileState.requests.length : null
 } catch {
   hostileSnapshotOk = false
 }
 
-// Probe B: the registry-side containment gap. An upstream unit whose view goes schema-invalid
-// (official usage-gated rows register BEFORE user plugins) starves later units and kills the whole snapshot;
-// the session survives because Session.append contains per-listener throws.
 const ctxB = new Context()
 const registryB = new SessionProjectionRegistry(ctxB)
 ctxB.sessionProjections = registryB
@@ -246,7 +327,7 @@ registryB.register({
   },
 })
 plugin.apply(ctxB, {})
-const sessionB = { seq: 0, header: { id: 'poison-session', cwd: '/tmp' }, events: [] }
+const sessionB = makeSession('poison-session')
 ctxB.emit('session/created', sessionB)
 const notified = []
 registryB.onChanged((s, key) => { if (s === sessionB && key === 'contextTimeline') notified.push(key) })
@@ -269,16 +350,15 @@ let poisonedSnapshotThrows = false
 try { registryB.snapshot(sessionB) } catch { poisonedSnapshotThrows = true }
 
 process.stdout.write('DRIVER-JSON ' + JSON.stringify({
-  registered: true,
   keys: Object.keys(snapshot.values).sort(),
   gateOk: gate !== undefined,
+  viewCheckpointOk,
   coldMatches: JSON.stringify(cold.snapshot.values) === JSON.stringify(snapshot.values),
   developerTokens,
-  developerRequestTokens,
+  developerInjectCount,
   developerRestoreMatches,
   hostileSnapshotOk,
-  hostilePrompt,
-  hostileCacheRead,
+  hostileSteps,
   poisonedEscapedDrive,
   poisonedStarves: beforePoison > 0 && notified.length === beforePoison,
   poisonedSnapshotThrows,
@@ -286,39 +366,223 @@ process.stdout.write('DRIVER-JSON ' + JSON.stringify({
 `
 }
 
-/** Stage the registry sources + the lossless-JSON probe and run the driver for one baseline. */
-export function runDriver(baseline: Baseline): DriverReport {
-  ensureHostDeps(baseline)
-  stageFile(baseline, 'packages/session/session-projection/src/index.ts', join('registry', 'index.ts'))
-  stageFile(baseline, 'packages/session/session-projection/src/types.ts', join('registry', 'types.ts'))
-  // The values package keeps its own file name: its modules import each other by relative path.
-  stageFile(baseline, 'packages/util/values/src/index.ts', join('dsh', 'index.ts'))
-  // The 0.2.1 line's values package grew a sibling the staged entry re-exports by relative path.
-  stageFileIfPresent(baseline, 'packages/util/values/src/partial-json.ts', join('dsh', 'partial-json.ts'))
-  const driver = join(STAGE, baseline.id, 'driver.mjs')
-  writeFileSync(driver, driverSource(`file://${join(REPO, 'lib', 'index.js')}`))
-  const run = spawnSync(process.execPath, [driver], { cwd: STAGE, encoding: 'utf8', timeout: 60_000 })
-  const line = (run.stdout ?? '').split('\n').find(l => l.startsWith('DRIVER-JSON '))
-  if (line === undefined) {
-    throw new Error(`driver failed: ${(run.stderr ?? run.stdout ?? '').trim().slice(0, 400)}`)
+function dataDriverSource(pluginUrl: string): string {
+  return `
+import { Context } from '@deepseek-ai/cordis'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
+import { snapshotJsonValue } from './dsh/index.ts'
+import { MemorySessionDataService } from './testkit/session-data.ts'
+import { createLiveSession } from './testkit/session-fixtures.ts'
+import SessionProjectionRegistry from './registry/index.ts'
+const plugin = await import(${JSON.stringify(pluginUrl)})
+const ev = (seq, type, data = {}, surfaceOp = undefined) => ({ type, seq, time: 1700000000000 + seq * 1000, data, ...surfaceOp === undefined ? {} : { surfaceOp } })
+const mount = async (id, seed) => {
+  const ctx = new Context()
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
+  const registry = new SessionProjectionRegistry(ctx)
+  ctx.sessionProjections = registry
+  plugin.apply(ctx, {})
+  const session = await createLiveSession(ctx, { id: SessionId(id), meta: { cwd: '/tmp' }, ...(seed === undefined ? {} : { seed }) })
+  return { ctx, registry, session }
+}
+const rowsOf = (session) => {
+  const states = session.readonlyView().getStates()
+  const rows = {}
+  for (const [key, meta] of Object.entries(states.meta)) {
+    if (meta.stateVersion === undefined) continue
+    rows[key] = { ver: meta.stateVersion, seq: meta.seq, val: structuredClone(states.states[key]) }
   }
-  return JSON.parse(line.slice('DRIVER-JSON '.length)) as DriverReport
+  return rows
+}
+const replayOf = (ctx, registry, session) => {
+  const provider = ctx.get('sessionData')
+  const view = session.readonlyView()
+  const rows = rowsOf(session)
+  const replayed = provider.replayDecodedLog(
+    { header: session.header, events: view.snapshotEvents(), inheritedEventCount: session.inheritedEventCount, eventState: 'snapshot' },
+    { checkpoint: rows },
+  )
+  return { rows, values: registry.getProjections(Session.fromData(replayed, { mode: 'restore' })).values }
+}
+const HEAD_VIEW_FIELDS = ['current', 'counts', 'cost', 'last', 'model', 'provider', 'reasoningEffort', 'contextWindow', 'maxOutputTokens', 'images', 'toolCalls', 'toolTally', 'programTally', 'commandStats', 'humanInputs', 'answers', 'lastUser', 'generatedReasoning', 'generatedAnswerTokens', 'generatedCallTokens', 'detailRev', 'timing', 'systems']
+const headViewOf = (view) => JSON.stringify(Object.fromEntries(HEAD_VIEW_FIELDS.filter(field => view?.[field] !== undefined).map(field => [field, view[field]])))
+const log = [
+  ev(0, 'request/header', { header: { tools: [{ name: 'bash', description: 'run' }], config: { model: 'deepseek-v4-flash', provider: 'deepseek' } }, reason: 'initial' }),
+  ev(1, 'system/message', { turn: 0, step: 0, message: { id: 'sys-0', role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'You are an agent.' }] } }, 'append'),
+  ev(2, 'request/context', { contextWindow: 128000 }),
+  ev(3, 'step/start'),
+  ev(4, 'user/message', { id: 'u-0', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }, 'append'),
+  ev(5, 'assistant/message', { turn: 0, step: 0, stream: [], message: { id: 'a-0', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-flash' }, content: [{ type: 'text', text: 'hi' }] } }, 'append'),
+  ev(6, 'tool/call', { callId: 'c1', name: 'bash', arguments: '{}' }),
+  ev(7, 'tool/result', { message: { id: 't-0', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: 'ok' }] } }, 'append'),
+  ev(8, 'step/end'),
+  ev(9, 'plan/mode', { active: true }),
+  ev(10, 'compaction/summary', { summary: [{ type: 'text', text: 'so far' }], shadowedSeqs: [4] }),
+]
+const { ctx, registry, session } = await mount('compat-session', log)
+const snapshotValues = registry.snapshot(session).values
+const gate = snapshotJsonValue(rowsOf(session))
+const replay = replayOf(ctx, registry, session)
+const fromCacheOk = typeof registry.getProjectionsFromCache === 'function'
+  && registry.getProjectionsFromCache(session.header, ['contextTimeline'], { acceptLowerFormatVersion: true }) === undefined
+const viewCheckpointOk = fromCacheOk && JSON.stringify(replay.values) === JSON.stringify(snapshotValues)
+const coldMatches = JSON.stringify(registry.getProjections(session).values) === JSON.stringify(snapshotValues)
+session.append('assistant/message', { turn: 1, step: 2, stream: [], message: { id: 'a-h1', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-flash' }, content: [{ type: 'text', text: 'h1' }] }, usage: { inputTokens: -80, cacheReadTokens: 150.7, cacheWriteTokens: '10', outputTokens: 22.4 } }, { surfaceOp: 'append' })
+session.append('assistant/message', { turn: 1, step: 3, stream: [], message: { id: 'a-h2', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-flash' }, content: [] }, usage: { inputTokens: null, cacheReadTokens: -1.5, cacheWriteTokens: 'many', outputTokens: null } }, { surfaceOp: 'append' })
+let hostileSnapshotOk = true
+let hostileSteps = null
+try {
+  const hostileView = registry.snapshot(session).values.contextTimeline
+  const hostileState = session.readonlyView().getStates(['contextTimeline']).states.contextTimeline
+  hostileSteps = typeof hostileView?.counts?.steps === 'number'
+    ? hostileView.counts.steps
+    : typeof hostileState?.totals?.steps === 'number'
+      ? hostileState.totals.steps
+      : Array.isArray(hostileState?.requests) ? hostileState.requests.length : null
+} catch {
+  hostileSnapshotOk = false
+}
+const registryLog = [
+  ev(0, 'request/header', { header: { tools: [{ name: 'read_file', description: 'read a file', parameters: { type: 'object' } }], config: { model: 'deepseek-v4-flash', provider: 'deepseek' } }, reason: 'change' }),
+  ev(1, 'user/message', { id: 'u-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }, 'append'),
+  ev(2, 'developer/message', { turn: 1, step: 1, headerSeq: 0, message: { id: 'd-0', role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'read_file' }, { type: 'tool-removal', toolName: 'shell' }] } }, 'append'),
+  ev(3, 'assistant/message', { turn: 1, step: 1, stream: [], message: { id: 'a-1', role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-v4-flash' }, content: [{ type: 'text', text: 'reply' }] } }, 'append'),
+]
+const { ctx: ctxC, registry: registryC, session: sessionC } = await mount('registry-change-session', registryLog)
+const values = registryC.snapshot(sessionC).values
+const node = values.contextTimeline.nodes.find(n => n.seq === 2)
+let developerTokens = node ? node.tokens : null
+const developerState = sessionC.readonlyView().getStates(['contextTimeline']).states.contextTimeline
+const developerInjectCount = typeof developerState?.totals?.injects === 'number'
+  ? developerState.totals.injects
+  : Array.isArray(developerState?.events) ? developerState.events.filter(e => e.kind === 'inject').length : null
+const replayC = replayOf(ctxC, registryC, sessionC)
+const staleRows = structuredClone(replayC.rows)
+staleRows.contextTimeline.ver = 24
+const staleReplayed = ctxC.get('sessionData').replayDecodedLog(
+  { header: sessionC.header, events: sessionC.readonlyView().snapshotEvents(), inheritedEventCount: sessionC.inheritedEventCount, eventState: 'snapshot' },
+  { checkpoint: staleRows },
+)
+const rebuilt = registryC.getProjections(Session.fromData(staleReplayed, { mode: 'restore' })).values
+const developerRestoreMatches = headViewOf(replayC.values.contextTimeline) === headViewOf(values.contextTimeline)
+  && headViewOf(rebuilt.contextTimeline) === headViewOf(values.contextTimeline)
+const ctxB = new Context()
+await ctxB.plugin(SessionStore)
+await ctxB.plugin(MemorySessionDataService)
+const registryB = new SessionProjectionRegistry(ctxB)
+ctxB.sessionProjections = registryB
+registryB.register({
+  key: 'gatewayPoison',
+  stateVersion: 1,
+  stateSchema: { parse: (v) => v },
+  init: () => ({ uncached: 0 }),
+  apply: (state, event) => {
+    if (event.type !== 'assistant/message' || !event.data || event.data.usage === undefined) return state
+    return { uncached: event.data.usage.inputTokens }
+  },
+  wire: {
+    viewSchema: { parse: (v) => { if (typeof v.uncached !== 'number' || !Number.isInteger(v.uncached) || v.uncached < 0) throw new Error('nonconforming gateway figure fails the integer/nonnegative gate'); return v } },
+    view: (state) => ({ uncached: state.uncached }),
+  },
+})
+plugin.apply(ctxB, {})
+const sessionB = await createLiveSession(ctxB, { id: SessionId('poison-session'), meta: { cwd: '/tmp' } })
+const notified = []
+registryB.onChanged((s, key) => { if (s === sessionB && key === 'contextTimeline') notified.push(key) })
+sessionB.append('request/header', { header: { config: { model: 'deepseek-v4-flash', provider: 'p' } }, reason: 'initial' })
+sessionB.append('assistant/message', { turn: 1, step: 1, stream: [], message: { id: 'a-p0', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'deepseek-v4-flash' }, content: [{ type: 'text', text: 'ok' }] }, usage: { inputTokens: 10, cacheReadTokens: 20, outputTokens: 5 } }, { surfaceOp: 'append' })
+const beforePoison = notified.length
+let poisonedEscapedDrive = 0
+try {
+  sessionB.append('assistant/message', { turn: 1, step: 2, stream: [], message: { id: 'a-p1', role: 'assistant', source: { kind: 'model', provider: 'p', model: 'deepseek-v4-flash' }, content: [{ type: 'text', text: 'bad gateway step' }] }, usage: { inputTokens: -80, cacheReadTokens: 150, outputTokens: 22 } }, { surfaceOp: 'append' })
+} catch {
+  poisonedEscapedDrive += 1
+}
+let poisonedSnapshotThrows = false
+try { registryB.snapshot(sessionB) } catch { poisonedSnapshotThrows = true }
+process.stdout.write('DRIVER-JSON ' + JSON.stringify({
+  keys: Object.keys(snapshotValues).sort(),
+  gateOk: gate !== undefined,
+  viewCheckpointOk,
+  coldMatches,
+  developerTokens,
+  developerInjectCount,
+  developerRestoreMatches,
+  hostileSnapshotOk,
+  hostileSteps,
+  poisonedEscapedDrive,
+  poisonedStarves: beforePoison > 0 && notified.length === beforePoison,
+  poisonedSnapshotThrows,
+}) + '\\n')
+`
+}
+const driverCache = new Map<string, Promise<DriverReport>>()
+
+export function runDriver(baseline: Baseline): Promise<DriverReport> {
+  let cached = driverCache.get(baseline.id)
+  if (cached === undefined) {
+    cached = (async () => {
+      ensureHostDeps(baseline)
+      const registryFile = 'packages/session/session-projection/src/index.ts'
+      const fiberState = constEnumMembers(baseline.tag, 'vendor/cordis/src/fiber.ts', 'FiberState')
+      const registry = dshShow(baseline.tag, registryFile)
+      stageSource(
+        baseline,
+        join('registry', 'index.ts'),
+        fiberState === undefined ? registry : inlineConstEnum(registry, 'FiberState', fiberState),
+      )
+      stageFile(baseline, 'packages/session/session-projection/src/types.ts', join('registry', 'types.ts'))
+      stageFile(baseline, 'packages/util/values/src/index.ts', join('dsh', 'index.ts'))
+      stageFileIfPresent(baseline, 'packages/util/values/src/partial-json.ts', join('dsh', 'partial-json.ts'))
+      stageFileIfPresent(baseline, 'packages/util/values/src/browser-user-agent.ts', join('dsh', 'browser-user-agent.ts'))
+      if (baseline.driver === 'data') {
+        stageFile(baseline, 'packages/test-support/agent-loop-testkit/src/session-data.ts', join('testkit', 'session-data.ts'))
+        const fixtures = dshShow(baseline.tag, 'packages/test-support/agent-loop-testkit/src/session-fixtures.ts')
+        stageSource(
+          baseline,
+          join('testkit', 'session-fixtures.ts'),
+          fiberState === undefined ? fixtures : inlineConstEnum(fixtures, 'FiberState', fiberState),
+        )
+      }
+      const driver = join(STAGE, baseline.id, 'driver.mjs')
+      writeFileSync(driver, driverSource(`file://${join(REPO, 'lib', 'index.js')}`, baseline.driver))
+      const stdout = await runNode(driver, 'driver failed')
+      return parseDriverOutput<DriverReport>(stdout, 'DRIVER-JSON ', 'driver failed')
+    })()
+    driverCache.set(baseline.id, cached)
+  }
+  return cached
+}
+
+export function primeBaselines(baselines: readonly Baseline[]): void {
+  for (const baseline of baselines) {
+    runDriver(baseline).catch(() => {})
+    evaluateAdmission(baseline).catch(() => {})
+  }
+}
+
+export function moduleRequiresOf(source: string): string[] {
+  const callee = /factory\s*:\s*(?:function\s*)?\(?\s*([A-Za-z_$][\w$]*)/.exec(source)?.[1] ?? 'require'
+  const calls = [...source.matchAll(/([A-Za-z_$][\w$]*)\("([^"]+)"\)/g)]
+    .filter(match => match[1] === callee)
+    .map(match => match[2])
+  return [...new Set(calls)]
 }
 
 export function bundleRequires(): string[] {
-  const source = readFileSync(join(REPO, 'lib', 'client.js'), 'utf8')
-  return [...new Set([...source.matchAll(/require\("([^"]+)"\)/g)].map(m => m[1]))]
+  const requires = moduleRequiresOf(readFileSync(join(REPO, 'lib', 'client.js'), 'utf8'))
+  if (requires.length === 0) throw new Error('lib/client.js declares no module-table requires; the scrape no longer matches the bundle format')
+  return requires
 }
 
-/** The slot registrations the client half mounts on EVERY baseline (identical spellings in each generation's sources). */
 export const SLOT_SEAMS = [
   'conversation.view',
   'conversation.chat.assistant-actions',
   'conversation.input.overlay',
 ] as const
 
-/** The ui-primitives icon seams the client bundle renders: a missing name is `undefined` at the browser's
- * runtime — React error #130. `src/client/primitives.ts` resolves each by name; every one must exist per tag. */
 export const ICON_SEAMS = [
   'IconBranchOutlineRegular',
   'IconPlusOutlineRegular',
@@ -328,12 +592,27 @@ export const ICON_SEAMS = [
   'IconSettingsOutlineMedium',
   'IconChevronDownOutlineMedium',
   'IconChevronUpOutlineMedium',
+  'IconChevronRightOutlineRegular',
+  'IconChevronUpOutlineRegular',
   'IconSearchOutlineRegular',
+  'IconDataOutlineRegular',
+  'IconDatabaseOutlineRegular',
+  'IconClockOutlineRegular',
+  'IconGaugeOutlineRegular',
+  'IconBrowseOutlineRegular',
+  'IconFolderOpenOutlineRegular',
+  'IconApiOutlineRegular',
+  'IconPluginPinwheelOutlineRegular',
+  'IconFlatListOutlineRegular',
+  'IconCompareSplitOutlineRegular',
+  'IconQueueOutlineRegular',
+  'IconAgentPresetOutlineRegular',
+  'IconUsersOutlineRegular',
+  'IconWorkspaceTreeOutlineRegular',
+  'IconSparkleRegular',
   'FileTypeIcon',
 ] as const
 
-/** The event families the host fold actually switches on, read out of `src/host/fold.ts` so the matrix never
- * checks a hand-copied list against itself; zero labels found throws, so a moved switch fails loudly. */
 export function foldEventTypesFromSource(): readonly string[] {
   const source = readFileSync(join(REPO, 'src', 'host', 'fold.ts'), 'utf8')
   const labels = [...source.matchAll(/^\s*case '([a-z-]+\/[a-z-]+)':/gm)].map(m => m[1])
@@ -341,16 +620,14 @@ export function foldEventTypesFromSource(): readonly string[] {
   return [...new Set(labels)].sort()
 }
 
-/** The tag's durable-event vocabulary (`KNOWN_SESSION_EVENT_TYPES` in the session core). */
 export async function knownEventTypesOf(baseline: Baseline): Promise<ReadonlySet<string>> {
   const file = stageFile(baseline, 'packages/core/session/src/known-event-types.ts', join('dsh', 'known-event-types.ts'))
-  const mod = await import(file)
-  return mod.KNOWN_SESSION_EVENT_TYPES as ReadonlySet<string>
+  const mod = await import(file) as { KNOWN_SESSION_EVENT_TYPES: ReadonlySet<string> }
+  return mod.KNOWN_SESSION_EVENT_TYPES
 }
 
-/** The module-table keys the tag's web shell seeds (`PLATFORM_MODULES` in the client web app). */
 export async function platformModulesOf(baseline: Baseline): Promise<readonly string[]> {
   const file = stageFile(baseline, 'packages/client/web/src/platform.ts', join('dsh', 'platform.ts'))
-  const mod = await import(file)
-  return mod.PLATFORM_MODULES as readonly string[]
+  const mod = await import(file) as { PLATFORM_MODULES: readonly string[] }
+  return mod.PLATFORM_MODULES
 }

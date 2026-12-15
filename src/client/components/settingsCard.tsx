@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode } from 'react'
 import { Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { IconChevronDown } from '../primitives'
+import { seatKeyOf, seatOf } from '../services'
 import { ClearButton, clearOnEscape } from './clearableInput'
 import type { SettingsField, SettingsState } from '../settings'
 import type { ViewKit } from '../viewkit'
@@ -10,6 +11,10 @@ interface SettingsCardProps {
   set?: (field: SettingsField, value: string) => void
 }
 
+type SettingsSeat = (selector: (state: SettingsState) => SettingsState | undefined) => SettingsState | undefined
+
+const NO_SETTINGS: SettingsSeat = () => {}
+
 interface PrefRowProps {
   label: string
   value: string
@@ -18,9 +23,37 @@ interface PrefRowProps {
   onPick: (id: string) => void
 }
 
+const MENU_ROW_HEIGHT = 34
+const MENU_CHROME = 12
+
+function roomAround(button: HTMLElement): { above: number; below: number } {
+  const rect = button.getBoundingClientRect()
+  let top = 0
+  let bottom = window.innerHeight
+  for (let node = button.parentElement; node !== null; node = node.parentElement) {
+    const overflowY = getComputedStyle(node).overflowY
+    if (overflowY !== 'auto' && overflowY !== 'scroll') continue
+    const scrollport = node.getBoundingClientRect()
+    top = scrollport.top
+    bottom = scrollport.bottom
+    break
+  }
+  return { above: rect.top - top - 4, below: bottom - rect.bottom - 4 }
+}
+
 function PrefRow(props: PrefRowProps): ReactElement {
   const [open, setOpen] = useState(false)
+  const [side, setSide] = useState<'bottom' | 'top'>('bottom')
   const active = props.options.find(o => o.id === props.value)?.label ?? props.value
+  const toggle = (event: ReactMouseEvent<HTMLButtonElement>): void => {
+    if (open) {
+      setOpen(false)
+      return
+    }
+    const room = roomAround(event.currentTarget)
+    setSide(room.below < props.options.length * MENU_ROW_HEIGHT + MENU_CHROME && room.above > room.below ? 'top' : 'bottom')
+    setOpen(true)
+  }
   return (
     <div className="lc-settings-row">
       <span className="lc-settings-label">{props.label}</span>
@@ -31,7 +64,7 @@ function PrefRow(props: PrefRowProps): ReactElement {
         selectedId={props.value}
         onSelect={(id) => { setOpen(false); props.onPick(id) }}
         align="end"
-        portal
+        side={side}
         anchor={(
           <button
             type="button"
@@ -39,7 +72,7 @@ function PrefRow(props: PrefRowProps): ReactElement {
             disabled={props.disabled}
             aria-haspopup="menu"
             aria-expanded={open}
-            onClick={() => { setOpen(v => !v) }}
+            onClick={toggle}
           >
             {active}
             <IconChevronDown />
@@ -61,14 +94,12 @@ interface PromptTextRowProps {
   onCommit: (text: string) => void
 }
 
-/** Local draft committed on blur (and on unmount without a prior blur), so typing never writes the wire per keystroke. */
 function PromptTextRow(props: PromptTextRowProps): ReactElement {
   const [draft, setDraft] = useState(props.value)
   const [focused, setFocused] = useState(false)
   const areaRef = useRef<HTMLTextAreaElement>(null)
   const latest = useRef({ draft: props.value, value: props.value, commit: props.onCommit })
   latest.current = { draft, value: props.value, commit: props.onCommit }
-  // Follow the served value only while the row is idle: a host push must never clobber in-progress typing.
   if (!focused && draft !== props.value) setDraft(props.value)
   useEffect(() => () => {
     const { draft: text, value, commit } = latest.current
@@ -122,7 +153,6 @@ function ShowHideRow(props: { t: Translate; label: string; value: string; disabl
   )
 }
 
-/** The harness projects no group chrome into `plugins.bundle.config`, so the card draws its own group head. */
 function Group(props: { title: string; children: ReactNode }): ReactElement {
   return (
     <div className="lc-settings-group" role="group" aria-label={props.title}>
@@ -154,6 +184,8 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
           onPick={(id) => { set?.('insightsEntry', id) }} />
         <ShowHideRow t={t} label={t('settings.fleetTab')} value={state.fleetTab} disabled={disabled}
           onPick={(id) => { set?.('fleetTab', id) }} />
+        <ShowHideRow t={t} label={t('settings.sessionPanelCard')} value={state.sessionPanelCard} disabled={disabled}
+          onPick={(id) => { set?.('sessionPanelCard', id) }} />
       </Group>
       <Group title={t('settings.group.view')}>
         <PrefRow
@@ -164,7 +196,6 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
             { id: 'today', label: t('ov.range.today') },
             { id: '7d', label: t('ov.range.7d') },
             { id: '30d', label: t('ov.range.30d') },
-            { id: 'all', label: t('ov.range.all') },
           ]}
           onPick={(id) => { set?.('defaultOverviewRange', id) }}
         />
@@ -186,10 +217,20 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
             { id: 'total', label: t('gran.total') },
             { id: 'delta', label: t('gran.delta') },
           ]}
-          onPick={(id) => { set?.('defaultTrendMode', id) }}
+          onPick={(id) => { set?.('defaultTimelineMode', id) }}
         />
-        <ShowHideRow t={t} label={t('settings.durationCurve')} value={state.durationCurve} disabled={disabled}
-          onPick={(id) => { set?.('defaultDurationCurve', id) }} />
+        <PrefRow
+          label={t('settings.metric')}
+          value={state.metric}
+          disabled={disabled}
+          options={[
+            { id: 'duration', label: t('timeline.duration') },
+            { id: 'tps', label: t('timeline.tps') },
+            { id: 'cache', label: t('timeline.cacheAxis') },
+            { id: 'none', label: t('timeline.none') },
+          ]}
+          onPick={(id) => { set?.('defaultTimelineMetric', id) }}
+        />
         <PrefRow
           label={t('settings.overviewAuto')}
           value={state.overviewAutoSteps}
@@ -236,6 +277,16 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
           ]}
           onPick={(id) => { set?.('defaultFileSort', id) }}
         />
+        <PrefRow
+          label={t('settings.balanceSource')}
+          value={state.balanceSource}
+          disabled={disabled}
+          options={[
+            { id: 'account', label: t('balance.account') },
+            { id: 'api', label: t('balance.api') },
+          ]}
+          onPick={(id) => { set?.('balanceSource', id) }}
+        />
       </Group>
       <Group title={t('settings.group.prompt')}>
         <p className="lc-settings-note">{t('settings.promptHint')}</p>
@@ -260,11 +311,14 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
   )
 }
 
-/** The Plugins page owns the page/section chrome, so rows render flat; unserved or absent degrades to nothing. */
 export function makePluginConfigCard(kit: ViewKit): (props: SettingsCardProps) => ReactElement | null {
   const { t } = kit
   return function PluginConfigCard(props: SettingsCardProps): ReactElement | null {
-    const state = typeof props.useContextSettings === 'function' ? props.useContextSettings(s => s) : undefined
+    return <PluginConfigCardBody key={seatKeyOf(props)} {...props} />
+  }
+  function PluginConfigCardBody(props: SettingsCardProps): ReactElement | null {
+    const read = seatOf<SettingsSeat>(props.useContextSettings, NO_SETTINGS)
+    const state = read(s => s)
     if (state === undefined || state.status === 'unavailable') return null
     return (
       <div className="lc-settings-prefs">

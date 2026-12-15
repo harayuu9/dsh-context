@@ -1,12 +1,9 @@
-/** The context browser's block map: a two-level squarified treemap where same-kind items fold into ONE
- * weighted block (every `bash` result, every load of a skill, injections by form), singular ones keep a block per item. */
-
 import type { Category, SurfaceNode } from '../shared/types'
-import type { Assembled } from './assemble'
+import { pricedSystemsOf, type Assembled } from '../shared/assemble'
 import { MESSAGE_CATS } from './categories'
 import type { Translate } from './i18n'
+import { formLabelOf } from './labels'
 
-/** Per-category fold cap: the top blocks by tokens plus one "others" block for the tail. */
 const MAX_BLOCKS = 12
 const TOP_BLOCKS = MAX_BLOCKS - 1
 
@@ -15,9 +12,7 @@ export interface MapBlock {
   label: string
   tokens: number
   count: number
-  /** One-item block: the browser row to open ('sys', 'tool:<name>', 'n<seq>'). */
   elem?: string
-  /** Multi-item block: the row-filter text matching the rows' tags. */
   query?: string
 }
 
@@ -27,19 +22,17 @@ export interface MapCat {
   blocks: MapBlock[]
 }
 
-export interface MapBox { x: number; y: number; w: number; h: number }
-export interface Laid<T> { item: T; rect: MapBox }
+interface MapBox { x: number; y: number; w: number; h: number }
+interface Laid<T> { item: T; rect: MapBox }
 
-/** The display label doubles as the row filter (the rows' tags use the same words); keys carry the
- * category and a `~` fold marker so every block key is unique across the whole map. */
 function groupOf(n: SurfaceNode, t: Translate): { gkey: string; label: string } {
   switch (n.cat) {
-    case 'tool': return { gkey: 'tool:' + (n.tool ?? '?'), label: n.tool ?? '?' }
+    case 'tool': return { gkey: `tool:${n.tool ?? '?'}`, label: n.tool ?? '?' }
     case 'skill':
       return n.skill !== undefined
-        ? { gkey: 'skill:' + n.skill, label: n.skill }
-        : { gkey: 'skill~' + (n.form || 'context'), label: t('form.' + (n.form || 'context')) }
-    default: return { gkey: 'inject:' + (n.form || 'context'), label: t('form.' + (n.form || 'context')) }
+        ? { gkey: `skill:${n.skill}`, label: n.skill }
+        : { gkey: `skill~${n.form || 'context'}`, label: formLabelOf(t, n.form) }
+    default: return { gkey: `inject:${n.form || 'context'}`, label: formLabelOf(t, n.form) }
   }
 }
 
@@ -53,7 +46,7 @@ function pushCat(cats: MapCat[], cat: Category | 'system' | 'tools', blocks: Map
     for (const b of rest) tokens += b.tokens
     folded = [
       ...blocks.slice(0, TOP_BLOCKS),
-      { key: '~' + cat, label: t('browser.mapOthers', { n: rest.length }), tokens, count: rest.length },
+      { key: `~${cat}`, label: t('browser.mapOthers', { n: rest.length }), tokens, count: rest.length },
     ]
   }
   let tokens = 0
@@ -63,18 +56,18 @@ function pushCat(cats: MapCat[], cat: Category | 'system' | 'tools', blocks: Map
 
 export function mapOf(view: Assembled, t: Translate, catLabel: (key: string) => string): MapCat[] {
   const cats: MapCat[] = []
-  const sys = view.system
-  if (sys !== null && sys.tokens > 0) {
+  const systems = pricedSystemsOf(view.systems)
+  if (systems.length > 0 && view.system !== null) {
     cats.push({
       cat: 'system',
-      tokens: sys.tokens,
-      blocks: [{ key: 'sys', label: catLabel('system'), tokens: sys.tokens, count: 1, elem: 'sys' }],
+      tokens: view.system.tokens,
+      blocks: [{ key: 'sys', label: catLabel('system'), tokens: view.system.tokens, count: systems.length, elem: 'sys' }],
     })
   }
   if (view.header !== null) {
     pushCat(cats, 'tools', view.header.tools
       .filter(tool => tool.tokens > 0)
-      .map(tool => ({ key: 'tools:' + tool.name, label: tool.name, tokens: tool.tokens, count: 1, elem: 'tool:' + tool.name })), t)
+      .map(tool => ({ key: `tools:${tool.name}`, label: tool.name, tokens: tool.tokens, count: 1, elem: `tool:${tool.name}` })), t)
   }
   for (const cat of MESSAGE_CATS) {
     const blocks: MapBlock[] = []
@@ -84,8 +77,8 @@ export function mapOf(view: Assembled, t: Translate, catLabel: (key: string) => 
       if (n.cat === 'user' || n.cat === 'assistant') {
         const label = n.cat === 'assistant' && Array.isArray(n.calls) && n.calls.length > 0
           ? n.calls.join(' › ')
-          : '#' + String(n.seq)
-        blocks.push({ key: 'n' + String(n.seq), label, tokens: n.tokens, count: 1, elem: 'n' + String(n.seq) })
+          : `#${String(n.seq)}`
+        blocks.push({ key: `n${String(n.seq)}`, label, tokens: n.tokens, count: 1, elem: `n${String(n.seq)}` })
         continue
       }
       const g = groupOf(n, t)
@@ -99,7 +92,7 @@ export function mapOf(view: Assembled, t: Translate, catLabel: (key: string) => 
     }
     for (const g of groups.values()) {
       blocks.push(g.count === 1
-        ? { key: g.key, label: g.label, tokens: g.tokens, count: 1, elem: 'n' + String(g.seq) }
+        ? { key: g.key, label: g.label, tokens: g.tokens, count: 1, elem: `n${String(g.seq)}` }
         : { key: g.key, label: g.label, tokens: g.tokens, count: g.count, query: g.label })
     }
     pushCat(cats, cat, blocks, t)
@@ -107,8 +100,6 @@ export function mapOf(view: Assembled, t: Translate, catLabel: (key: string) => 
   return cats
 }
 
-/** Squarified layout (Bruls–Huizing–van Wijk): biggest-first strips along the remaining rectangle's
- * shortest side, a new strip starting when the next item would worsen the worst aspect ratio. */
 export function squarify<T extends { tokens: number }>(items: readonly T[], box: MapBox): Laid<T>[] {
   const sized = items.filter(it => it.tokens > 0)
   sized.sort((a, b) => b.tokens - a.tokens)

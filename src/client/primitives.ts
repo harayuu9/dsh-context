@@ -1,6 +1,3 @@
-/** Named imports resolve defensively: an absent or renamed export would render as React error #130,
- * so each degrades to a render-nothing fallback. */
-
 import type { ReactElement } from 'react'
 import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 import type { IconProps } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -30,18 +27,33 @@ export const IconClose = resolveIcon('IconCloseOutlineRegular')
 export const IconSettings = resolveIcon('IconSettingsOutlineMedium')
 export const IconChevronDown = resolveIcon('IconChevronDownOutlineMedium')
 export const IconChevronUp = resolveIcon('IconChevronUpOutlineMedium')
+export const IconChevronRightRegular = resolveIcon('IconChevronRightOutlineRegular')
+export const IconChevronUpRegular = resolveIcon('IconChevronUpOutlineRegular')
 export const IconSearch = resolveIcon('IconSearchOutlineRegular')
 export const IconShare = resolveIcon('IconShareOutlineRegular')
+export const IconData = resolveIcon('IconDataOutlineRegular')
+export const IconDatabase = resolveIcon('IconDatabaseOutlineRegular')
+export const IconClock = resolveIcon('IconClockOutlineRegular')
+export const IconGauge = resolveIcon('IconGaugeOutlineRegular')
+export const IconBrowse = resolveIcon('IconBrowseOutlineRegular')
+export const IconFlatList = resolveIcon('IconFlatListOutlineRegular')
+export const IconCompareSplit = resolveIcon('IconCompareSplitOutlineRegular')
+export const IconAgentPreset = resolveIcon('IconAgentPresetOutlineRegular')
+export const IconFolderOpen = resolveIcon('IconFolderOpenOutlineRegular')
+export const IconWorkspaceTree = resolveIcon('IconWorkspaceTreeOutlineRegular')
+export const IconApi = resolveIcon('IconApiOutlineRegular')
+export const IconPlugin = resolveIcon('IconPluginPinwheelOutlineRegular')
+export const IconSkill = resolveIcon('IconSkillOutlineRegular')
+export const IconSparkle = resolveIcon('IconSparkleRegular')
 
-/** The harness's file-type glyph: its props are its own (`path`/`kind`), not an icon's. */
-export interface FileGlyphProps {
+interface FileGlyphProps {
   path?: string
   kind?: string
   size?: number
   className?: string
 }
 
-export type FileGlyphComponent = (props: FileGlyphProps) => ReactElement | null
+type FileGlyphComponent = (props: FileGlyphProps) => ReactElement | null
 
 export function resolveFileGlyph(source: Record<string, unknown> = ns): FileGlyphComponent {
   const found = exportOf('FileTypeIcon', source)

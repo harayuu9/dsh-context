@@ -1,77 +1,86 @@
-import { createElement as h, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
-import type { Category, ContextEventRecord, RequestRecord, SurfaceNode } from '../../shared/types'
-import { CATS } from '../categories'
-import { briefNodes, briefOf } from '../brief'
+import { createElement as h, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react'
+import type { Category, ContextEventRecord, RequestRecord, SurfaceNode, TimelineCounts } from '../../shared/types'
+import { TimelineReserved } from './timelineReserved'
+import { briefNodes, briefOf } from '../../shared/brief'
 import { headlineOf } from '../headline'
-import type { ContextViewProps } from '../services'
-import { conversationNodesOf, headersOf, imageLoaderOf, projectionOf, sessionAddressOf, unsupportedOf } from '../services'
-import type { ClientCtx, ConversationNodeLike } from '../services'
+import {
+  conversationBySeqOf, conversationNodesOf, headersOf, imageLoaderOf, projectionOf,
+  seatKeyOf, seatOf, sessionAddressOf, unsupportedOf, canOpenPathsOf, openPathVia,
+  openResourceVia, workspaceOf, type ContextViewProps, type ClientCtx, type ConversationNodeLike,
+} from '../services'
 import { makeContentFetcher, makeHeaderFetcher, useHistoryFace } from '../historyPage'
+import { makeDeltaFetcher } from '../timelineSource'
 import { useContextSession } from '../sessionData'
+import { COLD_TIMELINE } from '../coldTimeline'
 import { makeDetailNote } from './detailNote'
-import { canOpenPathsOf, openPathVia, openResourceVia, workspaceOf } from '../services'
+import { SkeletonPlot } from './skeleton'
 import { makeAttachmentOpener } from '../attachmentSource'
-import { activityOf, activityOfOps, locateStepOf, previewAddressOf, surfaceSeqOf } from '../fileActivity'
-import type { FileEntry, FileOp } from '../fileActivity'
-import { commandsOf, surfaceSeqOf as commandSurfaceSeqOf } from '../commands'
-import type { Command } from '../commands'
-import type { ContextSettings } from '../settings'
-import { overviewThresholdOf } from '../settings'
+import { activityOf, activityOfOps, locateStepOf, previewAddressOf, surfaceSeqOf, type FileEntry, type FileOp } from '../fileActivity'
+import { commandsOf, programsOf, tallyOfCommands, viewsOf, surfaceSeqOf as commandSurfaceSeqOf, type Command } from '../commands'
+import { overviewThresholdOf, type ContextSettings } from '../settings'
+import { TIMELINE_METRICS, METRIC_TEXT, metricOfChoice, type TimelineMetric } from '../timelineMetric'
 import type { ViewKit } from '../viewkit'
+import { IconFlatList } from '../primitives'
+import { TimelineIcon } from './timelineIcon'
 import type { AgentHeads } from '../agentHeads'
 import { agentSelfOf, providerModelLabelOf } from '../agentTree'
-import { makeContextBrowser } from './browser'
-import type { CatFocus } from './browser'
+import { makeContextBrowser, type CatFocus } from './browser'
+import { StepPick } from './browserPick'
 import { makeAgentGraph } from './agentGraph'
 import { Donut } from './donut'
 import { makeCurrentComposition } from './currentComposition'
-import { makeEventList } from './events'
-import { makeFileCard } from './fileCard'
-import type { FileFilter } from './fileCard'
+import { EVENT_FILTERS, eventFilterLabelOf, makeEventList, type EventKindFilter } from './events'
+import { makeFileCard, type FileFilter } from './fileCard'
+import { makeCardSkeletons } from './cardSkeletons'
 import { makeCommandPanel } from './commandPanel'
+import { makeCommandPager } from '../commandPages'
+import { useCommandLog } from './useCommandLog'
+import { tallyEntriesOf } from '../tallySort'
 import { makePluginInfo } from './pluginInfo'
+import { makeRecomCard } from './recomCard'
 import { makeUpgradeGate } from './upgradeGate'
 import { makeRequestDetail } from './requestDetail'
-import { countsOfRecords, makeStatsContext, makeSubagentCost, toolTallyOf } from './statsContext'
-import type { StatsJump } from './statsContext'
+import { makeStatsContext, makeSubagentCost, type StatsEventKind, type StatsJump } from './statsContext'
 import { makeStatsTiming } from './statsTiming'
 import { makeStatsTokens } from './statsTokens'
 import { makeLegend, makeStackedBar } from './stackedBar'
-import { aggregateByTurn, attachMarkers, boundaryIndex, jumpTargetOf, makeTrendChart, turnStepsOf } from './trendChart'
-import { makeTrendOverview } from './trendOverview'
+import { makeTimelineChart } from './timelineChart'
+import { aggregateByTurn, attachMarkers, boundaryIndex, jumpTargetOf, turnStepsOf } from './timelineModel'
+import { makeTimelineOverview } from './timelineOverview'
 import { stepStampOf } from './browserHelpers'
-import { cachedByData } from './derivedCache'
-import { assemble } from '../assemble'
+import { assembleCached, cachedByData } from './derivedCache'
 import { useLazyMount } from './useLazyMount'
-import { trendBandsOf } from '../dna'
-import type { TrendBand } from '../dna'
+import { useConversationSurface } from './useConversationSurface'
+import { useContextViewRelay } from './useContextViewRelay'
+import { dnaDeltaMaximaOf, timelineBandsOf, type TimelineBand } from '../dna'
 
-import { activateViewTab, openContextSidebar, subscribeContextFocus, takeContextFocus } from '../viewFocus'
+import { openFleetView, subscribeContextFocus, takeContextFocusRequest, useFleetMemberFocus, type ContextFocusRequest } from '../viewFocus'
 import { revealInScrollParent } from '../revealScroll'
 import { makeErrorBoundary } from './errorBoundary'
+import { trimRetentionMap } from '../retention'
+import { remoteStateOf } from './useRemoteState'
 
-// The page scrolls inside the conversation's shared `[data-conversation-scroll]` container, which the chat bottom-anchors;
-// a module-level per-session ledger survives tab remounts and restores once content renders.
 const viewScroll = new Map<string, number>()
 
-const EVENT_KINDS = ['inject', 'compaction', 'prune', 'model', 'mode'] as const
-/** Ordinary sweeps coalesce on this trailing delay; DNA bars are heavier and wait longer for the pointer to rest. */
 const HOVER_DELAY_MS = 140
+const HOVER_LOCK_MS = 320
 const DNA_HOVER_DELAY = 220
-/** Above this many retained steps the DNA bands are built lazily per rendered window. */
 const DNA_LAZY_MIN = 512
-/** Scroll a landed-on card to the top of the page's scrollport; no landing may stay below the fold. */
+const NO_COUNTS: TimelineCounts = { turns: 0, steps: 0, injects: 0, compactions: 0, prunes: 0, skills: 0, events: 0, modelSwitches: 0 }
+const BOUNDARY_EVENT_KINDS: ReadonlySet<ContextEventRecord['kind']> = new Set([
+  'compaction', 'prune', 'agent',
+  'goal-create', 'goal-complete', 'todo-add', 'todo-done', 'ask',
+  'team-task-create', 'team-task-complete',
+])
 function revealCard(root: HTMLElement | null, selector: string): void {
-  /* v8 ignore start -- every render path attaches the root and draws the landed-on card, so the target always resolves. */
+  /* v8 ignore start */
   const card = root?.querySelector(selector) ?? null
   if (card !== null) revealInScrollParent(card)
   /* v8 ignore stop */
 }
 
-/** Reveal the browser card only when NO part of it is in the window's visible slice: the in-card row reveal cannot be
- * seen from there, and an unconditional top-alignment would yank the page on wide layouts beside the reader. */
 function revealBrowserIfOffscreen(root: HTMLElement | null): void {
-  /* v8 ignore start -- every render path attaches the root and draws the browser card, so the target always resolves. */
+  /* v8 ignore start */
   if (root === null) return
   const browser = root.querySelector('.lc-col-browser')
   if (browser === null) return
@@ -80,9 +89,6 @@ function revealBrowserIfOffscreen(root: HTMLElement | null): void {
   /* v8 ignore stop */
 }
 
-/** The Context browser's height ceiling: the span from the first left card's top to the last card's bottom, rounded
- * up, so the browser is never shorter than the cards beside it and the cards below never move. The cards' own boxes
- * (not the column's) keep the cap independent of a stretched row; null (uncapped) without a usable measurement. */
 export function browserCapOf(cards: readonly { top: number; bottom: number }[]): number | null {
   const first = cards.at(0)
   const last = cards.at(-1)
@@ -91,42 +97,22 @@ export function browserCapOf(cards: readonly { top: number; bottom: number }[]):
   return Number.isFinite(span) && span > 0 ? Math.ceil(span) : null
 }
 
-/** The trend card's reserved body, so the pending and loaded states measure the same boxes (trendChart.css, requestDetail.css). */
-function TrendReserved(props: { children: ReactNode; catLabel: (cat: Category | 'system' | 'tools') => string }): ReactElement {
-  return (
-    <div className="lc-trend-lane">
-      <div className="lc-trend-plot">{props.children}</div>
-      <div className="lc-detail">
-        <div className="lc-detail-head" />
-        <div className="lc-brief" />
-        <div className="lc-stacked-wrap"><div className="lc-stacked" /></div>
-        <div className="lc-legend">
-          {CATS.map(c => (
-            <span key={c.key} className="lc-chip">
-              <i style={{ background: c.color }} />
-              <span className="lc-chip-label">{props.catLabel(c.key)}</span>
-              <span className="lc-chip-nums" />
-            </span>
-          ))}
-        </div>
-      </div>
-    </div>
-  )
-}
+type TabInfoSeat = () => { tab?: { visible?: boolean }; sidebar?: { expanded?: boolean } }
+
+const NO_TAB_INFO: TabInfoSeat = () => ({ tab: { visible: true } })
 
 export function makeContextView(
   ctx: ClientCtx,
   kit: ViewKit,
   settings: ContextSettings,
-  /** The page-scope cold-head cache the caller shares across every agent-data reader. */
   heads: AgentHeads,
 ): (props: ContextViewProps) => ReactElement {
   const { t, catLabel } = kit
   const StackedBar = makeStackedBar(kit)
   const Legend = makeLegend(kit)
   const CurrentComposition = makeCurrentComposition(kit, StackedBar, Legend)
-  const TrendChart = makeTrendChart(kit)
-  const TrendOverview = makeTrendOverview(kit)
+  const TimelineChart = makeTimelineChart(kit)
+  const TimelineOverview = makeTimelineOverview(kit)
   const RequestDetail = makeRequestDetail(kit, StackedBar, Legend)
   const EventList = makeEventList(kit)
   const FileCard = makeFileCard(kit, settings)
@@ -135,55 +121,55 @@ export function makeContextView(
   const StatsTiming = makeStatsTiming(kit, Donut)
   const StatsTokens = makeStatsTokens(kit, Donut)
   const PluginInfo = makePluginInfo(kit, ctx)
+  const RecomCard = makeRecomCard(kit, ctx)
   const UpgradeGate = makeUpgradeGate(kit)
   const DetailNote = makeDetailNote(kit)
   const ContextBrowser = makeContextBrowser(kit, StackedBar, settings)
+  const Skeletons = makeCardSkeletons(kit)
   const AgentGraph = makeAgentGraph(ctx, kit, heads)
   const ErrorBoundary = makeErrorBoundary(t)
 
   function ContextViewBody(props: ContextViewProps): ReactElement {
     const sessionId = props.sessionId
     const inSidebar = props.host === 'sidebar'
-    const { source, data, pressure, breakdown, usage } = useContextSession(props)
-    // `contextHeaders` (full system prompt + tool schemas) for the browser; absent on older Host halves → tokens-only with a note.
+    const { source, data: sessionData, pressure, breakdown, usage } = useContextSession(props)
+    const data = sessionData ?? COLD_TIMELINE
+    const ensurePart = source.ensurePart
     const headers = projectionOf(props, 'contextHeaders', headersOf)
     const [selectedSeq, setSelectedSeq] = useState<number | null>(null)
     const [hoveredSeq, setHoveredSeq] = useState<number | null>(null)
     const [hoverTurn, setHoverTurn] = useState<number | null>(null)
-    // Mount-time defaults from the plugin settings card (never written back).
     const [granularity, setGranularity] = useState<'step' | 'turn'>(() => settings.defaultGranularity())
-    const [trendMode, setTrendMode] = useState<'total' | 'delta'>(() => settings.defaultTrendMode())
+    const [timelineMode, setTimelineMode] = useState<'total' | 'delta'>(() => settings.defaultTimelineMode())
     const [dna, setDna] = useState(false)
-    const [adaptive, setAdaptive] = useState(false)
-    // The overview ribbon is exclusive with DNA mode (per-bar fingerprints are illegible at ribbon scale) and
-    // Adaptive (the whole log IS the visible window): activating one clears the others.
+    const [adaptive, setAdaptive] = useState(timelineMode === 'delta')
     const [overview, setOverview] = useState(false)
-    // The auto-overview threshold: the first time this session's retained log holds the configured number of steps,
-    // the trend switches to its ribbon face. Fired once per session for this view's lifetime, so a reader's toggle-off sticks.
     const overviewAutoAt = overviewThresholdOf(settings.overviewAutoSteps())
     const overviewAutoFired = useRef(new Set<string | undefined>())
     useLayoutEffect(() => {
-      if (data === null || overviewAutoAt === null || overviewAutoFired.current.has(sessionId)) return
+      if (overviewAutoAt === null || overviewAutoFired.current.has(sessionId)) return
       if (data.requests.length < overviewAutoAt) return
       overviewAutoFired.current.add(sessionId)
       setOverview(true)
       setDna(false)
       setAdaptive(false)
     }, [data, sessionId, overviewAutoAt])
-    const [durationCurve, setDurationCurve] = useState(() => settings.defaultDurationCurve() === 'show')
+    const switchTimelineMode = (mode: 'total' | 'delta'): void => {
+      if (mode === timelineMode) return
+      setTimelineMode(mode)
+      if (mode === 'delta' && !overview) setAdaptive(true)
+    }
+    const [metric, setMetric] = useState<TimelineMetric | null>(() => metricOfChoice(settings.defaultTimelineMetric()))
     const [focusTurn, setFocusTurn] = useState<number | null>(null)
     const [focusSeq, setFocusSeq] = useState<number | null>(null)
-    const [jumpSeq, setJumpSeq] = useState<number | null>(null)
+    const [jump, setJump] = useState<ContextFocusRequest | null>(null)
     const [hoverCat, setHoverCat] = useState<string | null>(null)
     const [focusCat, setFocusCat] = useState<string | null>(null)
-    // Sidebar-hosted copies stay mounted while the sidebar is collapsed (the dock only hides them): track real
-    // visibility so a hidden copy stops rendering its cards and the page never pays for two full context views.
     const [sidebarVisible, setSidebarVisible] = useState(true)
-    // Pointer-driven hovers are transient and must never block the pointer: the chart keeps its own immediate hover
-    // state, while the rest of the view follows in a transition so a sweep cannot stack synchronous full-view renders.
     const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
     const hoverPending = useRef<number | null>(null)
     const hoverAt = useRef(0)
+    const hoverLock = useRef(0)
     const clearHoverTimer = useCallback((): void => {
       if (hoverTimer.current !== null) {
         clearTimeout(hoverTimer.current)
@@ -200,8 +186,6 @@ export function makeContextView(
         return
       }
       const now = performance.now()
-      // First entry (or a deliberate slow move) previews immediately; a pointer sweep keeps only the trailing value, so
-      // the browser preview cannot force a layout per event. DNA bars carry thousands of bands, so DNA mode waits for rest.
       if (!dna && now - hoverAt.current > HOVER_DELAY_MS) {
         clearHoverTimer()
         hoverAt.current = now
@@ -214,19 +198,19 @@ export function makeContextView(
         hoverTimer.current = null
         const trailing = seq
         startTransition(() => {
-          /* v8 ignore next 2 -- the timer is cleared by a reset; the guard only covers a transition already
-             queued behind that reset, which jsdom's synchronous act cannot interleave. */
+          /* v8 ignore next 2 */
           if (hoverPending.current === trailing) setHoveredSeq(trailing)
         })
       }, dna ? DNA_HOVER_DELAY : HOVER_DELAY_MS)
     }, [clearHoverTimer, dna])
     const handleHoverTurn = useCallback((turn: number | null): void => {
+      if (turn !== null && performance.now() < hoverLock.current) return
       startTransition(() => { setHoverTurn(turn) })
     }, [])
     const handleHoverKey = useCallback((key: string | null): void => {
       startTransition(() => { setHoverCat(key) })
     }, [])
-    /* v8 ignore start -- jsdom has neither IntersectionObserver nor layout: the gate is verified in the live page. */
+    /* v8 ignore start */
     useEffect(() => {
       if (!inSidebar || typeof IntersectionObserver !== 'function') return
       const el = rootRef.current
@@ -238,15 +222,7 @@ export function makeContextView(
       return () => { observer.disconnect() }
     }, [inSidebar, data])
     /* v8 ignore stop */
-    const [pickedKinds, setPickedKinds] = useState<string[]>([...EVENT_KINDS])
-    const toggleKind = (k: string) => {
-      setPickedKinds((p) => {
-        if (p.length === EVENT_KINDS.length) return [k]
-        if (!p.includes(k)) return [...p, k]
-        return p.length === 1 ? [...EVENT_KINDS] : p.filter(x => x !== k)
-      })
-    }
-    // One-shot reveal bridge; `key` is the band key both DNA surfaces share ('sys' / 'tool:<name>' / 'n<seq>').
+    const [kindFilter, setKindFilter] = useState<EventKindFilter>('all')
     const [nodeFocus, setNodeFocus] = useState<{ step: number | 'live'; key: string; cat: Category | 'system' | 'tools' } | null>(null)
     const clearNodeFocus = useCallback(() => { setNodeFocus(null) }, [])
 
@@ -255,8 +231,6 @@ export function makeContextView(
       [ctx, sessionId],
     )
 
-    // The gateway page face can land after the first render (a watch rebuild remounts this view before the fiber
-    // re-fires): the fetchers below must rebuild when it lands or is revoked.
     const historyFace = useHistoryFace()
 
     const fetchContent = useMemo(
@@ -271,58 +245,87 @@ export function makeContextView(
         : undefined),
       [ctx, sessionId, historyFace],
     )
+    const fetchDelta = useMemo(
+      () => (typeof sessionId === 'string' && sessionId !== '' ? makeDeltaFetcher(sessionId) : undefined),
+      [sessionId],
+    )
+    const fetchOlderCommands = useMemo(
+      () => (typeof sessionId === 'string' && sessionId !== '' ? makeCommandPager(sessionId) : undefined),
+      [sessionId],
+    )
 
     const rootRef = useRef<HTMLDivElement | null>(null)
+    useConversationSurface(rootRef)
     const scrollerRef = useRef<HTMLElement | null>(null)
-    // The session whose position was already applied this mount — re-applying on re-renders would yank the reader's scroll.
     const restoredRef = useRef<string | null>(null)
     const [catFocus, setCatFocus] = useState<CatFocus | null>(null)
     const clearCatFocus = useCallback(() => { setCatFocus(null) }, [])
-    // One-shot kind request from the stats board's file pills.
     const [filterFocus, setFilterFocus] = useState<FileFilter | null>(null)
     const clearFilterFocus = useCallback(() => { setFilterFocus(null) }, [])
+    const [eventsFocus, setEventsFocus] = useState(0)
+    const onEventsClick = useCallback((kind: StatsEventKind | null): void => {
+      if (kind !== null) setKindFilter(kind)
+      setEventsFocus(n => n + 1)
+    }, [])
+    const [commandFocus, setCommandFocus] = useState<string | null>(null)
+    const clearCommandFocus = useCallback(() => { setCommandFocus(null) }, [])
+    const [commandReveal, setCommandReveal] = useState(0)
 
-    // Below-the-fold cards: keep the first commit to the cards the reader sees, then mount the event/file row in an
-    // idle slice once it nears the conversation viewport; the two skeleton cards reserve the row height.
-    const [belowFoldRef, belowFoldMounted] = useLazyMount(filterFocus !== null)
-    // The command panel sits below the event/file row as its own full-width lazy block.
-    const [cmdsRef, cmdsMounted] = useLazyMount()
-    // The browser card is visible but heavy (assembled rows for the current step): paint its card-shaped skeleton in
-    // the first commit, then fill it in the next idle slice so the open's commit stays small.
+    const [belowFoldRef, belowFoldMounted] = useLazyMount(filterFocus !== null || eventsFocus > 0)
+    const [cmdsRef, cmdsMounted] = useLazyMount(commandFocus !== null || commandReveal > 0)
     const [browserRef, browserMounted] = useLazyMount()
 
-    // The browser column's height cap (browserCapOf), re-measured for new data and ResizeObserver ticks: pane drags
-    // and card reflows change no prop.
+    useEffect(() => {
+      if (source.detailState !== 'ready') return
+      const timer = setTimeout(() => { ensurePart('spans') }, 0)
+      return () => { clearTimeout(timer) }
+    }, [source.detailState, ensurePart])
+    useEffect(() => {
+      if (!belowFoldMounted || source.detailState !== 'ready') return
+      ensurePart('files')
+      ensurePart('events')
+    }, [belowFoldMounted, source.detailState, ensurePart])
+    useEffect(() => {
+      if (browserMounted) ensurePart('nodes')
+    }, [browserMounted, ensurePart])
+    useEffect(() => {
+      if (cmdsMounted) ensurePart('commands')
+    }, [cmdsMounted, ensurePart])
+    useEffect(() => {
+      if (dna || timelineMode === 'delta') ensurePart('requests')
+    }, [dna, timelineMode, ensurePart])
+
     const leftColRef = useRef<HTMLDivElement | null>(null)
     const [browserCap, setBrowserCap] = useState<number | null>(null)
-    const [capTick, setCapTick] = useState(0)
-    // Measured AFTER paint: a layout effect reads every just-mounted card's rect before the first frame, which made the
-    // tab's paint wait for the whole panel's layout (issue #198). The cap lands a frame later; the cards are already
-    // stacked top-to-bottom, so only the flush bottom edge settles late.
-    useEffect(() => {
+    const syncBrowserCap = useCallback((): void => {
       const col = leftColRef.current
-      /* v8 ignore next 1 -- the loading frame renders no left column; every carded render attaches it. */
+      /* v8 ignore next 1 */
       if (col === null) return
-      // The column renders exactly the composition + trend cards — browserCapOf assumes that child set.
       const next = browserCapOf([...col.children].map(el => el.getBoundingClientRect()))
       setBrowserCap(prev => (prev === next ? prev : next))
-      // Hover/selection commits change no card geometry: only a new projection, a remount or a ResizeObserver tick re-measures.
-    }, [data, capTick, sidebarVisible])
-    /* v8 ignore start -- jsdom has neither ResizeObserver nor layout: the cap's math is pinned by browserCapOf's unit tests. */
+    }, [])
+    useEffect(() => {
+      syncBrowserCap()
+    }, [syncBrowserCap, data, sidebarVisible])
+    /* v8 ignore start */
     useEffect(() => {
       const col = leftColRef.current
       if (col === null || typeof ResizeObserver !== 'function') return
-      const observer = new ResizeObserver(() => { setCapTick(tick => tick + 1) })
+      const observer = new ResizeObserver(syncBrowserCap)
       observer.observe(col)
       for (const el of col.querySelectorAll(':scope > .lc-card')) observer.observe(el)
       return () => { observer.disconnect() }
-    }, [data, sidebarVisible])
+    }, [sidebarVisible, syncBrowserCap])
     /* v8 ignore stop */
-    // The stats board's jumps: a browser key lands on its own category row (skills inject, answers, user messages),
-    // a file kind on the File Activity card's matching chip.
     const onJump = useCallback((jump: StatsJump): void => {
+      if (jump === 'turns' || jump === 'steps') {
+        hoverLock.current = performance.now() + HOVER_LOCK_MS
+        handleHover(null)
+        handleHoverTurn(null)
+        revealCard(rootRef.current, '[data-lc-timeline]')
+        return
+      }
       if (jump === 'read' || jump === 'write' || jump === 'search' || jump === 'image') {
-        // The below-fold row may still be lazy: setting the focus forces its mount, and the reveal effect waits for it.
         setFilterFocus(jump)
         return
       }
@@ -330,26 +333,34 @@ export function makeContextView(
         ? { cat: 'skill' }
         : jump === 'answers' ? { cat: 'assistant', kind: 'answer' } : { cat: 'user' })
       revealCard(rootRef.current, '.lc-col-browser')
-    }, [])
-    // A band click lands on its category in the browser at that step; the browser's onOpenCat then focuses the chart.
+    }, [handleHover, handleHoverTurn])
     const revealCat = useCallback((cat: Category | 'system' | 'tools', seq: number): void => {
       setCatFocus({ cat, step: seq })
       revealBrowserIfOffscreen(rootRef.current)
     }, [])
-    // The family cell names the Agent Network card: its own tab when the preferences serve one, else the right Sidebar
-    // panel that keeps the card inline. Neither leaves a plain figure, not a dead button.
     const hasFamilyView = settings.fleetTab() === 'show' || settings.defaultPlacement() !== 'tab'
     const onTeamClick = useCallback((): void => {
-      if (!activateViewTab(t('tab.fleet'))) openContextSidebar(ctx)
-    }, [t])
+      openFleetView(ctx, t('tab.fleet'))
+    }, [ctx, t])
+    const onToolPick = useCallback((tool: string): void => {
+      const inSkill = data.nodes.some(n => n.tool === tool && n.cat === 'skill')
+      setCatFocus(inSkill ? { cat: 'skill' } : { cat: 'tool', query: tool })
+      revealCard(rootRef.current, '.lc-col-browser')
+    }, [data])
+    const onToolMore = useCallback((): void => {
+      setCatFocus({ cat: 'tool' })
+      revealCard(rootRef.current, '.lc-col-browser')
+    }, [])
+    const onCommandMore = useCallback((): void => {
+      setCommandReveal(n => n + 1)
+    }, [])
+    const focusMember = useFleetMemberFocus(typeof sessionId === 'string' ? sessionId : undefined)
 
-    // Restore the saved position in a layout effect, so the chat's bottom-anchored position never flashes in first.
     useLayoutEffect(() => {
-      if (typeof sessionId !== 'string' || sessionId === '' || data === null) return
+      if (typeof sessionId !== 'string' || sessionId === '') return
       if (restoredRef.current === sessionId) return
       restoredRef.current = sessionId
-      /* v8 ignore next 3 -- a layout effect body only runs while mounted and
-         both render paths attach rootRef, so the null arm cannot fire. */
+      /* v8 ignore next 3 */
       const scroller = rootRef.current !== null
         ? rootRef.current.closest('[data-conversation-scroll]')
         : null
@@ -358,54 +369,53 @@ export function makeContextView(
       scroller.scrollTop = viewScroll.get(sessionId) ?? 0
     }, [sessionId, data])
 
-    // Save the position in a layout-effect cleanup, so it fires before the incoming view's layout effects re-scroll the shared container.
-    useLayoutEffect(() => {
-      return () => {
+    useLayoutEffect(() =>
+      () => {
         if (typeof sessionId !== 'string' || sessionId === '') return
         const scroller = scrollerRef.current
         if (scroller === null) return
         viewScroll.set(sessionId, scroller.scrollTop)
+        trimRetentionMap(viewScroll, 'viewScroll')
       }
-    }, [sessionId])
+    , [sessionId])
 
-    // No locale subscription here: the harness slot outlet re-renders every entry on a locale switch, and the kit's
-    // bound `t` reads the active locale at call time.
-    const requests = data ? data.requests : []
-    const events = data ? data.events : []
-    const counts = data?.counts ?? countsOfRecords(requests, events)
-    // Only the three kinds the host tallies; model/mode switches carry no count.
-    const kindCounts: Record<string, number | undefined> = { inject: counts.injects, compaction: counts.compactions, prune: counts.prunes }
-    const shownEvents = pickedKinds.length === EVENT_KINDS.length ? events : events.filter(e => pickedKinds.includes(e.kind))
-    // Per-step bars, or one per turn (each turn's LAST step's record); memoized so hover-driven re-renders keep bar props identity-stable.
+    const requests = data.requests
+    const events = data.events
+    const counts = data.counts ?? NO_COUNTS
+    const kindCounts: Record<EventKindFilter, number | undefined> = {
+      all: counts.events,
+      inject: counts.injects,
+      compaction: counts.compactions,
+      prune: counts.prunes,
+      model: counts.modelSwitches,
+    }
+    const shownEvents = kindFilter === 'all' ? events : events.filter(e => e.kind === kindFilter)
     const displayRequests = useMemo(
       () => (granularity === 'turn' ? aggregateByTurn(requests) : requests),
       [requests, granularity],
     )
-    // Tallied over the RAW step records — turn-mode aggregates read their own stepCount instead.
     const stepsOf = useMemo(() => turnStepsOf(requests), [requests])
+    const remote = remoteStateOf(displayRequests.length, source.detailState, source.retryDetail)
     const opStampOf = useMemo(() => stepStampOf(requests), [requests])
     const markers = useMemo(() => attachMarkers(displayRequests, events), [displayRequests, events])
-    // A long log carries thousands of requests: assembling every step's context up front blocked the DNA toggle, so
-    // beyond the eager threshold the chart asks for one step at a time. Delta mode walks every step for its axis, but
-    // reads each step separately and keeps only a bounded cache instead of one array for the whole log.
-    /* v8 ignore next 1 -- the sidebar-visible operand is only reachable in a live dock (jsdom has no IO);
-       the hidden-copy path is verified on the live page and every main-host test covers the short-circuit. */
-    const dnaAllowed = dna && data !== null && (!inSidebar || sidebarVisible)
+    /* v8 ignore next 1 */
+    const dnaAllowed = dna && (!inSidebar || sidebarVisible)
     const dnaEager = dnaAllowed && displayRequests.length <= DNA_LAZY_MIN
-    // Bands depend on the header epoch as well as the timeline; the composite owner keeps a late epoch from
-    // reusing bands assembled without its system prompt/tool schemas.
     const dnaCacheOwner = useMemo(() => ({ data, headers }), [data, headers])
     const dnaBands = useMemo(
       () => (dnaEager
-        ? cachedByData(dnaCacheOwner, `dna:${granularity}`, () => displayRequests.map(req => trendBandsOf(assemble(data, headers, req.seq))))
+        ? cachedByData(dnaCacheOwner, `dna:${granularity}`, () => displayRequests.map(req => timelineBandsOf(assembleCached(data, headers, req.seq))))
         : null),
       [dnaEager, dnaCacheOwner, data, headers, displayRequests, granularity],
     )
-    // The chart owns the per-seq band cache (bounded by the fold's own step cap), so this stays a pure builder.
     const dnaAt = useMemo(() => {
       if (!dnaAllowed || displayRequests.length <= DNA_LAZY_MIN) return null
-      return (seq: number): TrendBand[] => trendBandsOf(assemble(data, headers, seq))
+      return (seq: number): TimelineBand[] => timelineBandsOf(assembleCached(data, headers, seq))
     }, [dnaAllowed, data, headers, displayRequests.length])
+    const deltaMaxima = useMemo(() => {
+      if (!dnaAllowed || timelineMode !== 'delta') return null
+      return cachedByData(dnaCacheOwner, `dnaDeltaMax:${granularity}`, () => dnaDeltaMaximaOf(data, headers, displayRequests))
+    }, [dnaAllowed, timelineMode, dnaCacheOwner, data, headers, displayRequests, granularity])
     const revealBand = useCallback((seq: number, band: { key: string; cat: Category | 'system' | 'tools' }): void => {
       setNodeFocus({ step: seq, key: band.key, cat: band.cat })
     }, [])
@@ -415,42 +425,75 @@ export function makeContextView(
       revealCard(rootRef.current, '.lc-fa-card')
     }, [filterFocus, belowFoldMounted])
 
-    // Chat → Context jump, leg 1: pick up the relay request once per mount, then subscribe — the sidebar landing
-    // keeps this view mounted.
+    useEffect(() => {
+      if (eventsFocus === 0 || !belowFoldMounted) return
+      revealCard(rootRef.current, '.lc-events-card')
+    }, [eventsFocus, belowFoldMounted])
+
+    useEffect(() => {
+      if (commandFocus === null || !cmdsMounted) return
+      revealCard(rootRef.current, '.lc-cmd-card')
+    }, [commandFocus, cmdsMounted])
+
+    useEffect(() => {
+      if (commandReveal === 0 || !cmdsMounted) return
+      revealCard(rootRef.current, '.lc-cmd-card')
+    }, [commandReveal, cmdsMounted])
+
     useEffect(() => {
       if (typeof sessionId !== 'string' || sessionId === '') return
       const take = (): void => {
-        const seq = takeContextFocus(sessionId)
-        if (seq !== null) setJumpSeq(seq)
+        const request = takeContextFocusRequest(sessionId)
+        if (request !== null) setJump(request)
       }
       take()
       return subscribeContextFocus(take)
     }, [sessionId])
 
-    // Leg 2: the relayed seq is the turn's LAST request — exactly the aggregate's record — so the jump pins that turn
-    // bar; the one-shot request must wait until the split generation's collections land (it re-fires then).
+    useContextViewRelay(sessionId, (target) => {
+      if (target === 'commands') {
+        setCommandReveal(n => n + 1)
+        return
+      }
+      const cat = typeof target === 'object' ? target.cat : target === 'tools' ? 'tool' : target === 'skills' ? 'skill' : null
+      if (cat !== null) {
+        setCatFocus({ cat })
+        revealCard(rootRef.current, '.lc-col-browser')
+        return
+      }
+      revealCard(rootRef.current, target === 'current' ? '[data-lc-current]' : '[data-lc-timeline]')
+    })
+
     const detailReady = source.detailState === 'ready' || source.detailState === 'legacy'
     useEffect(() => {
-      if (jumpSeq === null || data === null || !detailReady) return
-      setJumpSeq(null)
-      const target = jumpTargetOf(aggregateByTurn(requests), jumpSeq)
+      if (jump === null || !detailReady) return
+      setJump(null)
+      const target = jump.mode === 'step'
+        ? jumpTargetOf(requests, jump.seq)
+        : jumpTargetOf(aggregateByTurn(requests), jump.seq)
       if (target === null) return
-      setGranularity('turn')
+      if (jump.overview !== undefined) setOverview(jump.overview)
+      if (jump.timelineMode !== undefined) {
+        setTimelineMode(jump.timelineMode)
+        setAdaptive(jump.timelineMode === 'delta')
+        setDna(false)
+      }
+      setGranularity(jump.mode)
       setSelectedSeq(target.seq)
-      setFocusTurn(target.turn ?? 0)
-      /* v8 ignore next 2 -- the effect only fires while mounted, and both render paths attach
-         rootRef and render the composition card. */
-      const anchor = rootRef.current?.querySelector('[data-lc-current]') ?? null
-      if (anchor !== null) revealInScrollParent(anchor)
-    }, [jumpSeq, data, requests, detailReady])
+      if (jump.mode === 'step') {
+        setFocusTurn(null)
+        setFocusSeq(target.seq)
+        revealCard(rootRef.current, '[data-lc-timeline]')
+      } else {
+        setFocusSeq(null)
+        setFocusTurn(target.turn ?? 0)
+        revealCard(rootRef.current, '[data-lc-current]')
+      }
+    }, [jump, data, requests, detailReady])
 
-    const briefList = useMemo(() => (data ? cachedByData(data, 'briefList', () => briefNodes(data)) : []), [data])
+    const briefList = useMemo(() => cachedByData(data, 'briefList', () => briefNodes(data)), [data])
     const convNodes = conversationNodesOf(props)
-    const bySeq = useMemo(() => {
-      const m = new Map<number, ConversationNodeLike>()
-      for (const n of convNodes ?? []) m.set(n.seq, n)
-      return m
-    }, [convNodes])
+    const bySeq = useMemo(() => conversationBySeqOf(convNodes ?? []), [convNodes])
 
     let pinnedIdx = -1
     for (let i = 0; i < displayRequests.length; i++) if (displayRequests[i].seq === selectedSeq) pinnedIdx = i
@@ -462,8 +505,6 @@ export function makeContextView(
     if (activeIdx < 0) activeIdx = pinnedIdx
     if (activeIdx < 0 && displayRequests.length > 0) activeIdx = displayRequests.length - 1
     const activeReq = activeIdx >= 0 ? displayRequests[activeIdx] : null
-    // File activity follows the same active bar: the EXCLUSIVE upper bound is the next RAW request's seq (the picked step's own
-    // tool calls count too); the latest bar's null bound serves everything.
     let filesBefore: number | null = null
     if (activeReq !== null) {
       const ri = requests.findIndex(r => r.seq === activeReq.seq)
@@ -475,40 +516,48 @@ export function makeContextView(
     )
     const convOf = useCallback((seq: number): ConversationNodeLike | undefined => bySeq.get(seq), [bySeq])
 
-    // Memoized on the walk's inputs only: hover/select renders elsewhere leave every input reference untouched, so the walk is skipped.
-    // The live chat-node map moves independently of the projection, so it joins the cache owner.
     const fileCacheOwner = useMemo(() => ({ data, bySeq }), [data, bySeq])
     const fileActivity = useMemo(
-      () => {
-        if (data === null) return activityOf(briefList, convOf, filesBefore)
-        return cachedByData(fileCacheOwner, `files:${String(filesBefore)}`, () => (
-          data.fileOps !== undefined
-            ? activityOfOps(data.fileOps, data.archive, filesBefore)
-            : activityOf(briefList, convOf, filesBefore)
-        ))
-      },
+      () => cachedByData(fileCacheOwner, `files:${String(filesBefore)}`, () => (
+        data.fileOps !== undefined
+          ? activityOfOps(data.fileOps, data.archive, filesBefore)
+          : activityOf(briefList, convOf, filesBefore)
+      )),
       [fileCacheOwner, data, briefList, convOf, filesBefore],
     )
-    // The stats card's pill tallies; the null bound means the WHOLE session.
     const ioTotals = useMemo(
       () => {
-        const totals = (data !== null && data.fileOps !== undefined
+        const totals = (data.fileOps !== undefined
           ? activityOfOps(data.fileOps, data.archive, null)
           : activityOf(briefList, convOf, null)).totals
         return { reads: totals.read.ops, writes: totals.write.ops, searches: totals.search.ops, images: totals.image.ops }
       },
       [data, briefList, convOf],
     )
-    const toolTally = useMemo(() => (data ? cachedByData(data, 'toolTally', () => toolTallyOf(data.nodes)) : []), [data])
-    // The command log joins `gone` off the archive once per projection (the panel sorts/filters the joined list);
-    // a row folded before the collection existed serves no `commands` and the panel shows its empty state.
+    const toolTally = useMemo(() => tallyEntriesOf(data.toolTally), [data.toolTally])
     const commandList = useMemo(() => {
-      if (data === null || data.commands === undefined) return []
+      if (data.commands === undefined) return []
       const records = data.commands
       return cachedByData(data, 'commands', () => commandsOf(records, data.archive))
     }, [data])
+    const sessionKey = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+    const commandLog = useCommandLog(
+      commandList,
+      data.commandsFloor,
+      source.detailState === 'legacy' ? undefined : fetchOlderCommands,
+      sessionKey,
+    )
+    const fullCommandList = commandLog.records
     const workspace = typeof ctx.get === 'function' ? workspaceOf(ctx, typeof sessionId === 'string' ? sessionId : undefined) : undefined
-    // The capability is an async RPC answer, so file names stay inert until the probe settles.
+    const commandBoard = useMemo(() => {
+      const stats = data.commandStats ?? (fullCommandList.length > 0 ? tallyOfCommands(fullCommandList) : null)
+      const top = data.programTally !== undefined
+        ? tallyEntriesOf(data.programTally)
+        : programsOf(viewsOf(fullCommandList, workspace)).map(p => [p.name, p.n] as [string, number])
+      if (stats === null && top.length === 0) return { runs: 0, top: [] as [string, number][] }
+      return { runs: stats?.runs ?? 0, top }
+    }, [fullCommandList, data, workspace])
+    const hasCommands = fullCommandList.length > 0 || (data.commandStats?.runs ?? 0) > 0
     const [canOpenPaths, setCanOpenPaths] = useState(false)
     useEffect(() => {
       let live = true
@@ -519,9 +568,7 @@ export function makeContextView(
       () => (canOpenPaths ? openPathVia(ctx) : undefined),
       [canOpenPaths, ctx],
     )
-    // The preview column this tab registers into; the face is re-proved per call, so an HMR revocation leaves no stale opener.
     const previewOpener = useMemo(() => openResourceVia(ctx), [ctx])
-    const sessionKey = typeof sessionId === 'string' ? sessionId : undefined
     const previewFile = useMemo(
       () => previewOpener === undefined
         ? undefined
@@ -536,109 +583,95 @@ export function makeContextView(
       [ctx, sessionId, workspace],
     )
     const locateFileOp = useCallback((op: FileOp): void => {
-      // A nested Code-Mode op has no surface row of its own — it reveals on its parent run_code result.
       const seq = surfaceSeqOf(op)
       const step = locateStepOf(requests, seq, op.gone)
       if (step === null) return
-      setNodeFocus({ step, key: 'n' + String(seq), cat: 'tool' })
+      setNodeFocus({ step, key: `n${String(seq)}`, cat: 'tool' })
     }, [requests])
-    // A command row reveals its RESULT message in the browser (a nested Code-Mode run reveals its run_code parent);
-    // the panel sits below the fold, so the jump also brings the browser into view when it is offscreen.
     const locateCommand = useCallback((rec: Command): void => {
       const seq = commandSurfaceSeqOf(rec)
-      /* v8 ignore next 1 -- the panel renders the reveal affordance only when a surface target exists,
-         so this guard only backs up a direct call. */
+      /* v8 ignore next 1 */
       if (seq === undefined) return
       const step = locateStepOf(requests, seq, rec.gone)
       if (step === null) return
-      setNodeFocus({ step, key: 'n' + String(seq), cat: 'tool' })
+      setNodeFocus({ step, key: `n${String(seq)}`, cat: 'tool' })
       revealBrowserIfOffscreen(rootRef.current)
     }, [requests])
-    // A response node (seq === the request's) first appears in the NEXT step's surface, or the live surface on the last bar.
     const locateNode = useCallback((node: SurfaceNode, isResponse: boolean): void => {
-      /* v8 ignore next 1 -- locateNode is only wired to brief rows, and
-         brief !== null guarantees activeReq !== null in the same closure. */
+      /* v8 ignore next 1 */
       if (activeReq === null) return
       const next = isResponse && activeIdx + 1 < displayRequests.length ? displayRequests[activeIdx + 1] : null
       const step: number | 'live' = isResponse ? (next !== null ? next.seq : 'live') : activeReq.seq
-      setNodeFocus({ step, key: 'n' + String(node.seq), cat: node.cat })
+      setNodeFocus({ step, key: `n${String(node.seq)}`, cat: node.cat })
       revealBrowserIfOffscreen(rootRef.current)
     }, [activeReq, activeIdx, displayRequests])
 
-    // An injection event carries the seq of the surface node it added (fold.ts), so its row reveals that node at the
-    // step that first carried it. The served node's `gone` stamp bounds the reveal; its category is the fold's own verdict.
-    const nodeOfSeq = useMemo(() => {
-      if (data === null) return new Map<number, SurfaceNode>()
-      return cachedByData(data, 'nodeOfSeq', () => {
+    const nodeOfSeq = useMemo(() =>
+      cachedByData(data, 'nodeOfSeq', () => {
         const m = new Map<number, SurfaceNode>()
         for (const n of data.nodes) m.set(n.seq, n)
         for (const n of data.archive) m.set(n.seq, n)
         return m
       })
-    }, [data])
-    // A boundary row only links when its landing step is still retained: a just-compacted live tail has no next request yet.
+    , [data])
     const canEventFocus = useCallback((ev: ContextEventRecord): boolean => (
-      ev.kind !== 'compaction' && ev.kind !== 'prune' ? true : boundaryIndex(requests, ev.seq) >= 0
+      BOUNDARY_EVENT_KINDS.has(ev.kind) ? boundaryIndex(requests, ev.seq) >= 0 : true
     ), [requests])
+    const revealStep = useCallback((seq: number): void => {
+      const idx = boundaryIndex(requests, seq)
+      /* v8 ignore next 1 */
+      if (idx < 0) return
+      const target = requests[idx].seq
+      setOverview(false)
+      setGranularity('step')
+      setSelectedSeq(target)
+      setFocusSeq(target)
+      revealCard(rootRef.current, '[data-lc-timeline]')
+    }, [requests])
+    const pickMilestone = useCallback((seq: number): void => {
+      revealStep(seq)
+      revealBrowserIfOffscreen(rootRef.current)
+    }, [revealStep])
     const focusEvent = useCallback((ev: ContextEventRecord): void => {
-      if (ev.kind === 'compaction' || ev.kind === 'prune') {
-        // A boundary event sits in the gap before the step it contributed to — the first request logged after it, where
-        // the trend draws its ✂ marker. The overview ribbon has no bar to scroll to, so the jump also leaves that face.
-        const idx = boundaryIndex(requests, ev.seq)
-        /* v8 ignore next 1 -- canEventFocus keeps a landless boundary row out of the link, so this guard only backs up a direct caller. */
-        if (idx < 0) return
-        const seq = requests[idx].seq
-        setOverview(false)
-        setGranularity('step')
-        setSelectedSeq(seq)
-        setFocusSeq(seq)
-        revealCard(rootRef.current, '[data-lc-trend]')
+      if (BOUNDARY_EVENT_KINDS.has(ev.kind)) {
+        revealStep(ev.seq)
         return
       }
       const node = nodeOfSeq.get(ev.seq)
       const step = locateStepOf(requests, ev.seq, node?.gone)
-      // Removed before any step dispatched it: there is nothing left to show.
       if (step === null) return
-      setNodeFocus({ step, key: 'n' + String(ev.seq), cat: node?.cat ?? 'inject' })
+      setNodeFocus({ step, key: `n${String(ev.seq)}`, cat: node?.cat ?? 'inject' })
       revealCard(rootRef.current, '.lc-col-browser')
-    }, [requests, nodeOfSeq])
-
-    if (!data) {
-      return (
-        <div className="lc-root" ref={rootRef}>
-          {source.detailState === 'failed'
-            ? <DetailNote state="failed" onRetry={source.retryDetail} />
-            : <div className="lc-empty">{t('loading')}</div>}
-        </div>
-      )
-    }
+    }, [requests, nodeOfSeq, revealStep])
+    const selectStep = useCallback((seq: number | null): void => {
+      setSelectedSeq(seq)
+      if (seq !== null) revealBrowserIfOffscreen(rootRef.current)
+    }, [])
 
     const markerOf = (req: RequestRecord): ContextEventRecord | undefined => {
       const i = displayRequests.indexOf(req)
-      /** v8 ignore next 1 -- the only caller passes displayRequests[activeIdx], an element of the very array indexOf scans. */
-      return i >= 0 ? markers[i] : undefined
+      /* v8 ignore next 1 */
+      return markers[i]
     }
 
-    // Provider-anchored occupancy: the 4-chars/token heuristic undercounts CJK by ~10–15%, so the headline anchors to the billed total.
+    const spansReserved = source.detailState !== 'legacy' && source.detailState !== 'failed' && data.spans === undefined
     const head = headlineOf(data, pressure, breakdown)
 
-    // Turn highlight is hover-only (strip hover wins, then the hovered bar's turn): a pinned/default selection never glows.
     let activeTurn: number | null = hoverTurn
     if (activeTurn === null && hoveredSeq !== null) {
       for (const req of displayRequests) if (req.seq === hoveredSeq) { activeTurn = req.turn ?? null; break }
     }
 
-    // Mirrors the browser's shared category hover; the overview's 'free' key drops — it has no segment in the chart or the detail bar.
-    const trendHoverCat = hoverCat !== null && hoverCat !== 'free' ? hoverCat : null
+    const timelineHoverCat = hoverCat !== null && hoverCat !== 'free' ? hoverCat : null
 
-    const localeSvc = ctx.get('locale')
+    const localeSvc = typeof ctx.get === 'function' ? ctx.get('locale') : undefined
     const activeLocale = localeSvc !== undefined && typeof localeSvc.getLocale === 'function'
       ? localeSvc.getLocale().active
       : 'en'
     const subtitle = providerModelLabelOf(data.provider, data.model, data.reasoningEffort)
     const gate = unsupportedOf(data.unsupported)
 
-    /* v8 ignore next 2 -- only a real dock collapse hides a sidebar copy; jsdom has no IntersectionObserver. */
+    /* v8 ignore next 2 */
     if (inSidebar && !sidebarVisible) return <div className="lc-root" ref={rootRef} />
 
     const compositionCard = (
@@ -649,124 +682,139 @@ export function makeContextView(
         onHoverKey={handleHoverKey}
       />
     )
-    // Both trend faces share the records + hover/select flow; only the overview's turn click pins instead of scroll-centering.
-    // The `key` stays out (a spread carrying it trips React's spread-key warning) and rides the faces for the per-session remount.
-    // ALL retained requests (bounded by the host's maxKeptTurns/maxRequestSteps config): earlier turns/steps stay reachable.
-    const trendBase = {
+    const timelineBase = {
       requests: displayRequests,
-      markers,
       selectedSeq: pinnedReq ? pinnedReq.seq : null,
       hoveredSeq,
       activeTurn,
       granularity,
-      mode: trendMode,
-      hoverCat: trendHoverCat,
+      mode: timelineMode,
+      hoverCat: timelineHoverCat,
       focusCat,
-      durationCurve,
-      onSelect: setSelectedSeq,
+      metric,
+      hoverLock,
+      onSelect: selectStep,
       onHover: handleHover,
       onHoverTurn: handleHoverTurn,
     }
-    const trendCard = (
-      <div className="lc-card" data-lc-trend>
+    const timelineCard = (
+      <div className="lc-card" data-lc-timeline>
         <div className="lc-card-title">
-          <span className="lc-card-title-text">{t('trend.title')}</span>
-          <span className="lc-gran lc-trend-mods" role="group">
+          <span className="lc-card-title-text">
+            <TimelineIcon />
+            {t('timeline.title')}
+          </span>
+          <span className="lc-gran lc-timeline-mods" role="group">
             <button
               type="button"
-              className={'lc-gran-btn' + (dna ? ' lc-gran-on' : '')}
-              title={t('trend.dnaTip')}
+              className={`lc-gran-btn${dna ? ' lc-gran-on' : ''}`}
+              aria-pressed={dna}
+              title={t('timeline.dnaTip')}
               onClick={() => {
                 const on = !dna
                 setDna(on)
                 if (on) setOverview(false)
               }}
-            >{t('trend.dna')}</button>
+            >{t('timeline.dna')}</button>
             <button
               type="button"
-              className={'lc-gran-btn' + (adaptive ? ' lc-gran-on' : '')}
-              title={t('trend.adaptiveHint')}
+              className={`lc-gran-btn${adaptive ? ' lc-gran-on' : ''}`}
+              aria-pressed={adaptive}
+              title={t('timeline.adaptiveHint')}
               onClick={() => {
                 const on = !adaptive
                 setAdaptive(on)
                 if (on) setOverview(false)
               }}
-            >{t('trend.adaptive')}</button>
+            >{t('timeline.adaptive')}</button>
             <button
               type="button"
-              className={'lc-gran-btn' + (durationCurve ? ' lc-gran-on' : '')}
-              title={t('trend.durationTip')}
-              onClick={() => { setDurationCurve(on => !on) }}
-            >{t('trend.duration')}</button>
-            <button
-              type="button"
-              className={'lc-gran-btn' + (overview ? ' lc-gran-on' : '')}
-              title={t('trend.overviewTip')}
+              className={`lc-gran-btn${overview ? ' lc-gran-on' : ''}`}
+              aria-pressed={overview}
+              title={t('timeline.overviewTip')}
               onClick={() => {
                 const on = !overview
                 setOverview(on)
                 if (on) { setDna(false); setAdaptive(false) }
               }}
-            >{t('trend.overview')}</button>
+            >{t('timeline.overview')}</button>
           </span>
-          <div className="lc-trend-ctl">
+          <span className="lc-timeline-metric">
+            <StepPick
+              value={metric ?? 'none'}
+              options={[
+                ...TIMELINE_METRICS.map(id => ({ value: id, label: t(METRIC_TEXT[id].label), title: t(METRIC_TEXT[id].tip) })),
+                { value: 'none', label: t('timeline.none'), title: t('timeline.noneTip'), ariaLabel: t('timeline.noneAria') },
+              ]}
+              ariaLabel={t('timeline.metric')}
+              onChange={(next) => { setMetric(metricOfChoice(next)) }}
+            />
+          </span>
+          <div className="lc-timeline-ctl">
             <div className="lc-gran">
               <button
-                className={'lc-gran-btn' + (granularity === 'step' ? ' lc-gran-on' : '')}
+                className={`lc-gran-btn${granularity === 'step' ? ' lc-gran-on' : ''}`}
+                aria-pressed={granularity === 'step'}
                 onClick={() => { setGranularity('step') }}
               >{t('gran.step')}</button>
               <button
-                className={'lc-gran-btn' + (granularity === 'turn' ? ' lc-gran-on' : '')}
+                className={`lc-gran-btn${granularity === 'turn' ? ' lc-gran-on' : ''}`}
+                aria-pressed={granularity === 'turn'}
                 onClick={() => { setGranularity('turn') }}
               >{t('gran.turn')}</button>
             </div>
             <div className="lc-gran" title={t('gran.modeHint')}>
               <button
-                className={'lc-gran-btn' + (trendMode === 'total' ? ' lc-gran-on' : '')}
-                onClick={() => { setTrendMode('total') }}
+                className={`lc-gran-btn${timelineMode === 'total' ? ' lc-gran-on' : ''}`}
+                aria-pressed={timelineMode === 'total'}
+                onClick={() => { switchTimelineMode('total') }}
               >{t('gran.total')}</button>
               <button
-                className={'lc-gran-btn' + (trendMode === 'delta' ? ' lc-gran-on' : '')}
-                onClick={() => { setTrendMode('delta') }}
+                className={`lc-gran-btn${timelineMode === 'delta' ? ' lc-gran-on' : ''}`}
+                aria-pressed={timelineMode === 'delta'}
+                onClick={() => { switchTimelineMode('delta') }}
               >{t('gran.delta')}</button>
             </div>
           </div>
         </div>
         {displayRequests.length === 0
-          // Split generation, first detail read pending or failed: say so instead of claiming no history.
           ? (detailReady
-            ? <TrendReserved catLabel={catLabel}><div className="lc-empty">{t('trend.empty')}</div></TrendReserved>
-            : <TrendReserved catLabel={catLabel}>
-              <DetailNote state={source.detailState === 'failed' ? 'failed' : 'loading'} onRetry={source.retryDetail} />
-            </TrendReserved>)
+            ? <TimelineReserved catLabel={catLabel}><div className="lc-empty">{t('timeline.empty')}</div></TimelineReserved>
+            : <TimelineReserved catLabel={catLabel}>
+              {remote.kind === 'failed'
+                ? <DetailNote state="failed" onRetry={remote.retry} />
+                : <SkeletonPlot />}
+            </TimelineReserved>)
           : (
             <div>
               {overview
                 ? (
-                  <TrendOverview
+                  <TimelineOverview
                     key={sessionId}
-                    {...trendBase}
+                    {...timelineBase}
+                    events={events}
+                    onPickMilestone={pickMilestone}
                     onPickCat={revealCat}
                     onPickTurn={(turn) => {
                       setGranularity('turn')
-                      // No scroll to center: pin the turn's closing record — the same seq its aggregate keeps.
                       let seq: number | null = null
                       for (const req of displayRequests) if ((req.turn ?? 0) === turn) seq = req.seq
-                      /* v8 ignore next 1 -- the clicked block always has records (blocks walk the same list),
-                         so the pinned seq is never null. */
-                      if (seq !== null) setSelectedSeq(seq)
+                      /* v8 ignore next 1 */
+                      if (seq !== null) selectStep(seq)
                     }}
                   />
                 )
                 : (
-                  <TrendChart
+                  <TimelineChart
                     key={sessionId}
-                    {...trendBase}
+                    {...timelineBase}
+                    events={events}
                     focusTurn={focusTurn}
                     focusSeq={focusSeq}
                     adaptive={adaptive}
                     dna={dnaBands}
                     dnaAt={dnaAt}
+                    deltaMaxima={deltaMaxima}
                     onPickBand={revealBand}
                     onPickTurn={(turn) => { setGranularity('turn'); setFocusTurn(turn) }}
                     onFocusTurnHandled={() => { setFocusTurn(null) }}
@@ -775,16 +823,14 @@ export function makeContextView(
                 )}
               <RequestDetail
                 request={activeReq}
-                // Delta mode pairs the detail with the SAME previous record the chart diffs against (first bar: null).
-                prev={trendMode === 'delta' && activeIdx >= 0 ? (activeIdx > 0 ? displayRequests[activeIdx - 1] : null) : undefined}
-                /** v8 ignore next 1 -- RequestDetail renders only when displayRequests.length > 0, which forces activeReq
-                 * non-null via the activeIdx fallback above. */
+                prev={timelineMode === 'delta' && activeIdx >= 0 ? (activeIdx > 0 ? displayRequests[activeIdx - 1] : null) : undefined}
+                /* v8 ignore next 1 */
                 marker={activeReq !== null ? markerOf(activeReq) : undefined}
                 brief={brief}
                 convOf={convOf}
                 stepsOf={stepsOf}
                 onLocate={locateNode}
-                hoverKey={trendHoverCat}
+                hoverKey={timelineHoverCat}
                 onHoverKey={handleHoverKey}
               />
             </div>
@@ -798,6 +844,7 @@ export function makeContextView(
         convNodes={convNodes}
         fetchContent={fetchContent}
         fetchHeader={fetchHeader}
+        fetchDelta={fetchDelta}
         previewSeq={hoveredSeq}
         pinSeq={pinnedReq !== null ? pinnedReq.seq : null}
         hoverKey={hoverCat}
@@ -811,10 +858,12 @@ export function makeContextView(
         onDetailRetry={source.retryDetail}
         catFocus={catFocus}
         onCatFocusHandled={clearCatFocus}
-        // The DNA switch is shared with the trend card: both toggles move as one.
         dna={dna}
         onDnaChange={setDna}
+        delta={timelineMode === 'delta'}
+        onDeltaChange={(on) => { switchTimelineMode(on ? 'delta' : 'total') }}
         locale={activeLocale}
+        session={sessionKey}
       />
     )
 
@@ -824,44 +873,57 @@ export function makeContextView(
         {inSidebar ? null : (
           <div className="lc-cols lc-head">
             <StatsContext counts={counts} humanInputs={data.humanInputs} answers={data.answers} toolCalls={data.toolCalls}
-              files={ioTotals} tools={toolTally}
-              cost={data.cost} locale={activeLocale} sessionId={typeof sessionId === 'string' ? sessionId : undefined}
-              onJump={onJump} onTeamClick={hasFamilyView ? onTeamClick : undefined} />
-            <PluginInfo />
+              files={ioTotals} tools={toolTally} commands={commandBoard}
+              cost={data.cost} costRead={data.costRead} locale={activeLocale} sessionId={typeof sessionId === 'string' ? sessionId : undefined}
+              onJump={onJump} onTeamClick={hasFamilyView ? onTeamClick : undefined}
+              onToolPick={onToolPick}
+              onToolMore={onToolMore}
+              onCommandPick={hasCommands ? setCommandFocus : undefined}
+              onCommandMore={hasCommands ? onCommandMore : undefined}
+              onEventsClick={onEventsClick} />
+            <div className="lc-col">
+              <PluginInfo />
+              <RecomCard key={typeof sessionId === 'string' ? sessionId : undefined} />
+            </div>
           </div>
         )}
         <div className="lc-cols lc-head">
-          <StatsTokens usage={usage} current={data.current} breakdown={breakdown} />
-          <StatsTiming timing={data.timing ?? null} spans={data.spans} locale={activeLocale} />
+          <StatsTokens usage={usage} current={data.current} breakdown={breakdown}
+            generatedReasoning={data.generatedReasoning} generatedAnswerTokens={data.generatedAnswerTokens}
+            generatedCallTokens={data.generatedCallTokens} />
+          <StatsTiming timing={data.timing ?? null} spans={data.spans} locale={activeLocale} reserve={spansReserved} />
         </div>
 
         <div className="lc-cols lc-cols-main">
-          <div className="lc-col flex-1 min-w-[min(360px,100%)]" ref={leftColRef}>{compositionCard}{trendCard}</div>
-          {/* The row's stretch makes the cap the card's height, ending it flush with the left cards; the /context
-              modal draws its own stack. The DNA feed lays out every message, so the card's rows region scrolls inside. */}
+          <div className="lc-col flex-1 min-w-[min(360px,100%)]" ref={leftColRef}>{compositionCard}{timelineCard}</div>
           <div
             ref={browserRef}
             className="lc-col lc-col-browser flex-1 min-w-[min(360px,100%)]"
             style={browserCap !== null ? { maxHeight: browserCap } : undefined}
-          >{browserMounted ? browserCard : <div className="lc-card lc-deferred-skeleton" style={{ height: '100%', minHeight: 320 }} aria-hidden="true" />}</div>
+          >{browserMounted ? browserCard : <Skeletons.Browser />}</div>
         </div>
 
         <div className="lc-cols" ref={belowFoldRef}>
           {belowFoldMounted ? (<>
-            <div className="lc-card lc-col flex-1 min-w-[min(360px,100%)]">
+            <div className="lc-card lc-events-card lc-col flex-1 min-w-[min(360px,100%)]">
               <div className="lc-card-title">
-                <span className="lc-card-title-text">{t('events.title')}</span>
+                <span className="lc-card-title-text">
+                  <IconFlatList size={14} />
+                  {t('events.title')}
+                </span>
                 <div className="lc-kinds @max-[380px]/lc-card:flex-wrap">
-                  {EVENT_KINDS.map((k) => {
+                  {EVENT_FILTERS.map((k) => {
                     const n = kindCounts[k]
+                    const active = kindFilter === k
                     return (
                       <button
                         key={k}
                         data-kind={k}
-                        className={'lc-gran-btn' + (pickedKinds.includes(k) ? ' lc-gran-on lc-kind-' + k : '')}
-                        onClick={() => { toggleKind(k) }}
+                        className={`lc-gran-btn lc-kind-${k}${active ? ' lc-gran-on' : ''}`}
+                        aria-pressed={active}
+                        onClick={() => { setKindFilter(k) }}
                       >
-                        {t('kind.' + k)}
+                        {eventFilterLabelOf(t, k)}
                         {n !== undefined ? <span className="lc-kind-n">{kit.fmt(n)}</span> : null}
                       </button>
                     )
@@ -881,27 +943,26 @@ export function makeContextView(
               filterFocus={filterFocus} onFilterFocusHandled={clearFilterFocus}
               state={source.detailState} onRetry={source.retryDetail} />
           </>) : (<>
-            <div className="lc-card lc-col flex-1 min-w-[min(360px,100%)] lc-deferred-skeleton" style={{ minHeight: 450 }} aria-hidden="true" />
-            <div className="lc-card lc-col flex-1 min-w-[min(360px,100%)] lc-deferred-skeleton" style={{ minHeight: 450 }} aria-hidden="true" />
+            <Skeletons.Events />
+            <Skeletons.Files />
           </>)}
         </div>
 
         <div className="lc-cols" ref={cmdsRef}>
           {cmdsMounted ? (
-            /* Keyed like the trend faces: a session switch resets the panel's filter/query/expanded-row state. */
-            <CommandPanel key={sessionId} commands={commandList} stats={data.commandStats} floor={data.commandsFloor}
+            <CommandPanel key={sessionId} commands={fullCommandList} stats={data.commandStats} floor={data.commandsFloor}
+              fill={commandLog}
               workspace={workspace} stampOf={opStampOf} onLocate={locateCommand} fetchContent={fetchContent}
+              focusProgram={commandFocus} onFocusProgramHandled={clearCommandFocus}
               state={source.detailState} onRetry={source.retryDetail} />
-          ) : (
-            <div className="lc-card lc-col flex-1 min-w-[min(360px,100%)] lc-deferred-skeleton" style={{ minHeight: 320 }} aria-hidden="true" />
-          )}
+          ) : <Skeletons.Commands />}
         </div>
 
-        {/* The card's standalone home is the Fleet tab; the right Sidebar's panel is too narrow to split, so it keeps the card inline. */}
         {inSidebar ? (
           <AgentGraph
             sessionId={typeof sessionId === 'string' ? sessionId : undefined}
             self={agentSelfOf(data, pressure, breakdown, usage)}
+            focusId={focusMember}
           />
         ) : null}
 
@@ -914,7 +975,14 @@ export function makeContextView(
     )
   }
 
+  function ContextViewGate(props: ContextViewProps): ReactElement {
+    const useTabInfo = (props as ContextViewProps & { useTabInfo?: TabInfoSeat }).useTabInfo
+    const info = seatOf(useTabInfo, NO_TAB_INFO)()
+    if (props.host === 'sidebar' && info.tab?.visible !== true) return h('div', { className: 'lc-root' })
+    return h(ContextViewBody, props)
+  }
+
   return function ContextView(props: ContextViewProps): ReactElement {
-    return h(ErrorBoundary, null, h(ContextViewBody, props))
+    return h(ErrorBoundary, null, h(ContextViewGate, { ...props, key: seatKeyOf(props) }))
   }
 }

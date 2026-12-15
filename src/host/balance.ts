@@ -1,18 +1,13 @@
-/** The DeepSeek open-platform balance route: the API key never rides to the browser, so the host reads `GET /user/balance` from the
- * platform ROOT and serves only redacted figures. Any missing fact answers a typed `null`, and identical in-flight reads share one
- * outbound fetch. */
-
 import { asRecord } from './record'
+import { amountOf } from '../shared/decode'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PlatformBalance, PlatformBalanceEntry } from '../shared/types'
-import { type ConnectionHostFace, registerPostRoute } from './connection'
+import { mountPostRoute, reply } from './postRoute'
 
 export const BALANCE_ROUTE = '/api/dsh-context/balance'
 
-/** The API-key provider route key: the `deepseek-account` route holds no key and never serves the balance. */
 const DEEPSEEK_PROVIDER = 'deepseek-official'
 
-/** Stock entry ids of the platform's own settings rows, including the two web rows carrying the same credential. */
 const DEEPSEEK_SETTINGS_IDS = ['llm-deepseek', 'web-deepseek-api', 'web-search-deepseek']
 
 const PUBLIC_BASE_URL = 'https://api.deepseek.com'
@@ -23,7 +18,6 @@ interface SettingsHostFace {
   describe?(options?: { redactSecrets?: boolean }): unknown
 }
 
-/** The provider directory names the DeepSeek row, so a renamed entry still answers. */
 interface LlmHostFace {
   listConfigurableProviders?(): unknown
 }
@@ -32,9 +26,8 @@ interface CredentialsHostFace {
   resolve?(ref: string): Promise<{ value?: unknown } | undefined>
 }
 
-function amountOf(value: unknown): number | null {
-  const n = typeof value === 'string' ? Number(value) : value
-  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null
+interface AccountHostFace {
+  getBalance?(client: { version: string; locale: string; timezoneOffsetSeconds: number }): Promise<unknown>
 }
 
 interface DeepSeekFacts { baseUrl: string; apiKey: string }
@@ -44,7 +37,6 @@ interface DeepSeekRow {
   baseURL?: string
 }
 
-/** Candidate settings ids in fold order: the row the provider directory names, then the stock ids. */
 function deepseekSettingsIds(ctx: Context): string[] {
   const ids: string[] = []
   const llm = ctx.get('llm') as LlmHostFace | undefined
@@ -64,21 +56,17 @@ function deepseekSettingsIds(ctx: Context): string[] {
         }
       }
     } catch {
-      // The directory is optional: the stock ids below still answer.
     }
   }
   for (const id of DEEPSEEK_SETTINGS_IDS) if (!ids.includes(id)) ids.push(id)
   return ids
 }
 
-/** Fold the DeepSeek platform rows from the redacted Config-form `describe()` projection: the credential ref and endpoint override live
- * at the section root, and a hostile row drops whole while valid siblings serve. */
 function deepseekRowsOf(ctx: Context): DeepSeekRow[] {
   const settings = ctx.get('settings') as SettingsHostFace | undefined
   if (typeof settings?.describe !== 'function') return []
   let rows: unknown
   try {
-    // Read redacted: a row's literal key is a secret this fold has no use for.
     rows = settings.describe({ redactSecrets: true })
   } catch {
     return []
@@ -104,15 +92,11 @@ function deepseekRowsOf(ctx: Context): DeepSeekRow[] {
     const apiKeyEnv = value.apiKeyEnv
     if (typeof apiKeyEnv !== 'string' || apiKeyEnv === '') continue
     const baseURL = value.baseURL
-    deepseekRows.push({
-      apiKeyEnv,
-      baseURL: typeof baseURL === 'string' && baseURL !== '' ? baseURL : undefined,
-    })
+    deepseekRows.push({ apiKeyEnv, baseURL: typeof baseURL === 'string' && baseURL !== '' ? baseURL : undefined })
   }
   return deepseekRows
 }
 
-/** Only the ORIGIN counts: the account route sits at the API root while row endpoints carry paths. */
 function platformRootOf(baseURL: string | undefined): string {
   if (baseURL === undefined) return PUBLIC_BASE_URL
   try {
@@ -124,7 +108,6 @@ function platformRootOf(baseURL: string | undefined): string {
   }
 }
 
-/** The first DeepSeek row whose credential resolves serves; `null` when any fact is missing. */
 async function resolveFacts(ctx: Context): Promise<DeepSeekFacts | null> {
   const credentials = ctx.get('credentials') as CredentialsHostFace | undefined
   const resolve = typeof credentials?.resolve === 'function' ? credentials.resolve.bind(credentials) : undefined
@@ -146,15 +129,12 @@ async function resolveFacts(ctx: Context): Promise<DeepSeekFacts | null> {
   return null
 }
 
-/** The total is the two re-proved parts summed, so the viewer's arithmetic is the authority; an entry failing the shape drops whole, and
- * a payload with no valid entry is no balance at all. */
 export function balanceOfPayload(value: unknown): PlatformBalance | null {
   const data = asRecord(value)
   if (data === null) return null
   const infos = Array.isArray(data.balance_infos) ? data.balance_infos : []
   const balances: PlatformBalanceEntry[] = []
   for (const info of infos) {
-    // A hostile entry may throw on property access; it drops whole.
     try {
       const entry = asRecord(info)
       if (entry === null) continue
@@ -173,6 +153,47 @@ export function balanceOfPayload(value: unknown): PlatformBalance | null {
     : null
 }
 
+function walletAmountsOf(rows: unknown): Map<string, number> | null {
+  const amounts = new Map<string, number>()
+  if (!Array.isArray(rows)) return amounts
+  for (const row of rows) {
+    try {
+      const entry = asRecord(row)
+      if (entry === null) continue
+      const currency = entry.currency
+      const raw = entry.balance
+      const amount = typeof raw === 'string' ? Number(raw) : raw
+      if (typeof currency !== 'string' || currency === ''
+        || typeof amount !== 'number' || !Number.isFinite(amount)) continue
+      if (amount < 0) return null
+      if (!amounts.has(currency)) amounts.set(currency, amount)
+    } catch {
+      continue
+    }
+  }
+  return amounts
+}
+
+export function accountBalanceOf(value: unknown): PlatformBalance | null {
+  const result = asRecord(value)
+  if (result === null || result.status !== 'ready') return null
+  const toppedUp = walletAmountsOf(result.value)
+  const granted = walletAmountsOf(result.bonusWallets)
+  if (toppedUp === null || granted === null) return null
+  const currencies: string[] = []
+  for (const currency of [...toppedUp.keys(), ...granted.keys()]) {
+    if (!currencies.includes(currency)) currencies.push(currency)
+  }
+  const balances = currencies.map((currency) => {
+    const grantedAmount = granted.get(currency) ?? 0
+    const toppedUpAmount = toppedUp.get(currency) ?? 0
+    return { currency, total: grantedAmount + toppedUpAmount, granted: grantedAmount, toppedUp: toppedUpAmount }
+  })
+  return balances.length > 0
+    ? { isAvailable: balances.some(entry => entry.total > 0), balances }
+    : null
+}
+
 type BalanceFetcher = (url: string, init: RequestInit) => Promise<Response>
 
 const defaultFetcher: BalanceFetcher = (url, init) => fetch(url, init)
@@ -183,48 +204,64 @@ export function setBalanceFetcher(next: BalanceFetcher | null): void {
   fetcher = next ?? defaultFetcher
 }
 
-let inFlight: Promise<PlatformBalance | null> | null = null
+const inFlight = new Map<string, Promise<PlatformBalance | null>>()
 
 export function resetBalance(): void {
-  inFlight = null
+  inFlight.clear()
 }
 
-/** One platform read shared by identical reads already in flight; nothing is remembered, since the balance moves with every billed
- * request. Every failure path — transport, timeout, non-ok status, malformed payload — resolves `null`. */
 async function readBalance(facts: DeepSeekFacts): Promise<PlatformBalance | null> {
-  if (inFlight !== null) return inFlight
-  inFlight = (async () => {
+  const key = `${facts.baseUrl}\u0000${facts.apiKey}`
+  const pending = inFlight.get(key)
+  if (pending !== undefined) return pending
+  const promise = (async () => {
     let value: PlatformBalance | null = null
     try {
-      const response = await fetcher(facts.baseUrl + '/user/balance', {
-        headers: { accept: 'application/json', authorization: 'Bearer ' + facts.apiKey },
+      const response = await fetcher(`${facts.baseUrl}/user/balance`, {
+        headers: { accept: 'application/json', authorization: `Bearer ${facts.apiKey}` },
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       })
       if (response.ok) value = balanceOfPayload(await response.json())
     } catch {
-      // Any failure serves null — the capsule stays hidden.
     }
     return value
   })()
-  const settled = inFlight
+  inFlight.set(key, promise)
   try {
-    return await settled
+    return await promise
   } finally {
-    // Clear the shared slot so the next read fetches fresh figures.
-    inFlight = null
+    inFlight.delete(key)
   }
 }
 
-/** The registration rides the injected fiber, so unloading withdraws it. */
-export function watchBalanceChannel(ctx: Context): void {
-  ctx.inject(['connection'], (c) => {
+async function readAccountBalance(ctx: Context, version: string): Promise<PlatformBalance | null> {
+  try {
+    const account = ctx.get('deepseekAccount') as AccountHostFace | undefined
+    const getBalance = typeof account?.getBalance === 'function' ? account.getBalance.bind(account) : undefined
+    if (getBalance === undefined) return null
+    return accountBalanceOf(await getBalance({ version, locale: 'en', timezoneOffsetSeconds: 0 }))
+  } catch {
+    return null
+  }
+}
 
-    const handler = async (): Promise<Response> => {
-      const facts = await resolveFacts(ctx)
-      const value = facts !== null ? await readBalance(facts) : null
-      return Response.json({ ok: true, value }, { headers: { 'cache-control': 'no-store' } })
-    }
+async function readApiBalance(ctx: Context): Promise<PlatformBalance | null> {
+  const facts = await resolveFacts(ctx)
+  return facts === null ? null : readBalance(facts)
+}
 
-    registerPostRoute(c, c.get('connection') as ConnectionHostFace | undefined, BALANCE_ROUTE, handler, 'dsh-context: balance route')
+export function watchBalanceChannel(ctx: Context, version = '0.0.0'): void {
+  mountPostRoute({
+    ctx,
+    deps: ['connection'],
+    path: BALANCE_ROUTE,
+    label: 'dsh-context: balance route',
+    handler: () => async (): Promise<Response> => {
+      const [account, api] = await Promise.all([
+        readAccountBalance(ctx, version),
+        readApiBalance(ctx),
+      ])
+      return reply({ ok: true, value: { account, api } })
+    },
   })
 }

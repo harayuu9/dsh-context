@@ -2,8 +2,7 @@ import { createElement as h } from 'react'
 import assert from 'node:assert/strict'
 import { describe, test, vi } from 'vitest'
 import { BASELINES } from '../../baselines'
-import { conversationNodesOf, imageLoaderOf, openResourceVia, openSessionVia, sessionAddressOf } from '../../../src/client/services'
-import type { SessionStandardProps } from '../../../src/client/services'
+import { conversationNodesOf, imageLoaderOf, openResourceVia, openSessionVia, sessionAddressOf, type SessionStandardProps } from '../../../src/client/services'
 import { makeContentFetcher, watchHistoryFaces } from '../../../src/client/historyPage'
 import { makeRichText } from '../../../src/client/components/richText'
 import { makeContextView } from '../../../src/client/components/contextView'
@@ -18,24 +17,22 @@ import { baselineCtx, chatSeat, convNodes } from './baselineFaces'
 
 const kit = makeKit()
 
-/** The plain-session resolver a non-subagent caller passes. */
 const plainOf = (sessionId: string) => () => ({ kind: 'session' as const, sessionId })
 
-// The plugin must hand EVERY markdown render a well-formed `labels` object (the primitives REQUIRE it).
 const captured = vi.hoisted(() => ({ markdownProps: undefined as Record<string, unknown> | undefined }))
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', async () => {
   const React = await import('react')
   return {
     MarkdownText: (props: Record<string, unknown>) => {
       captured.markdownProps = props
-      return React.createElement('div', null, String(props.text ?? ''))
+      return React.createElement('div', null, (props.text ?? '') as string)
     },
     JsonTree: () => React.createElement('div', null, 'json-tree'),
     IconCopyOutlineRegular: () => React.createElement('span', null),
     IconCheckOutlineRegular: () => React.createElement('span', null),
     IconSettingsOutlineMedium: () => React.createElement('span', null),
-    // The coloring hook's plain fallback: `undefined` runs render the command text uncolored.
-    useCodeHighlighter: () => () => undefined,
+    useCodeHighlighter: () => () => {},
+    useDismissOnOutsidePointer: () => {},
     writeClipboard: async () => true,
   }
 })
@@ -55,6 +52,18 @@ function timeline(): ContextTimeline {
     droppedNodes: 0,
     archive: [],
   }
+}
+
+function mountTab(ctx: TestClientCtx) {
+  const settings = createContextSettings()
+  const View = makeContextView(asClientCtx(ctx), kit, settings, makeAgentHeads())
+  const nodes = convNodes()
+  const props: SessionStandardProps = {
+    sessionId: 's-face',
+    useProjection: (key: string) => (key === 'contextTimeline' ? timeline() : undefined),
+    useChat: chatSeat(nodes),
+  }
+  return mount(h(View, props))
 }
 
 for (const baseline of BASELINES) {
@@ -77,7 +86,6 @@ for (const baseline of BASELINES) {
 
     test('the targeted content fetch rides the gateway history face and envelope', async () => {
       const { ctx, calls } = baselineCtx()
-      // Arm the declared inject the way the client apply does; the slot is unloaded afterwards.
       watchHistoryFaces(asClientCtx(ctx))
       const fetcher = makeContentFetcher(plainOf('s-face'))
       assert.ok(fetcher !== undefined, 'the baseline history face serves a fetcher')
@@ -88,7 +96,6 @@ for (const baseline of BASELINES) {
       assert.deepEqual(node.content, [{ type: 'text', text: 'history node hello' }])
       assert.deepEqual(calls.page, [{ address: { kind: 'session', sessionId: 's-face' }, throughSeq: 4, beforeSeq: 5 }])
       await fetcher(4)
-      // History is immutable: a re-read never re-fetches.
       assert.equal(calls.page.length, 1)
       ctx.dispose()
       assert.equal(makeContentFetcher(plainOf('s-face')), undefined, 'the unloaded slot leaves no face behind')
@@ -112,7 +119,6 @@ for (const baseline of BASELINES) {
     })
 
     test('the session jump rides this generation\'s navigation seam (issue #90)', () => {
-      // The composition this line serves: the view-owner face always, the retired sessions verb only where declared.
       const { ctx } = baselineCtx()
       const nav = baseline.client.sessionNav
       const jumped: string[] = []
@@ -137,15 +143,7 @@ for (const baseline of BASELINES) {
 
     test('the Context tab renders through the seats of this generation without tripping the error boundary', async () => {
       const { ctx } = baselineCtx()
-      const settings = createContextSettings()
-      const View = makeContextView(asClientCtx(ctx), kit, settings, makeAgentHeads())
-      const nodes = convNodes()
-      const props: SessionStandardProps = {
-        sessionId: 's-face',
-        useProjection: (key: string) => (key === 'contextTimeline' ? timeline() : undefined),
-        useChat: chatSeat(nodes),
-      }
-      const m = await mount(h(View, props))
+      const m = await mountTab(ctx)
       const rendered = text(m.container)
       assert.ok(rendered.includes(DICT_EN['overview.title']), 'the tab rendered, not the error card')
       await click(queryAll(m.container, '.lc-br-cat-row')[2])
@@ -196,15 +194,7 @@ for (const baseline of BASELINES) {
       })
       watchHistoryFaces(asClientCtx(ctx))
       assert.equal(makeContentFetcher(plainOf('s-face')), undefined, 'the hostile face left the slot unset')
-      const settings = createContextSettings()
-      const View = makeContextView(asClientCtx(ctx), kit, settings, makeAgentHeads())
-      const nodes = convNodes()
-      const props: SessionStandardProps = {
-        sessionId: 's-face',
-        useProjection: (key: string) => (key === 'contextTimeline' ? timeline() : undefined),
-        useChat: chatSeat(nodes),
-      }
-      const m = await mount(h(View, props))
+      const m = await mountTab(ctx)
       assert.ok(text(m.container).includes(DICT_EN['overview.title']), 'the tab still rendered around a hostile face')
       await m.unmount()
       ctx.dispose()

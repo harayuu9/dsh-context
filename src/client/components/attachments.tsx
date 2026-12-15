@@ -1,11 +1,7 @@
-/** Attachment blocks in the message's OWN order. One click IS the preview: the card hands the attachment's named
- * host path to dsh's own preview column (`attachmentSource.ts`); a refused open leaves a note on that card alone. */
-
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
-import { attachmentExtension } from '../../shared/attachment'
-import type { AttachmentRef } from '../../shared/attachment'
+import { attachmentExtension, type AttachmentRef } from '../../shared/attachment'
 import { estimateFileTokens } from '../../shared/fileTokens'
-import { estimateImageTokens } from '../../shared/imageTokens'
+import { MAX_IMAGE_TOKENS, estimateImageTokens } from '../../shared/imageTokens'
 import { fmtBytes } from '../format'
 import type { AttachmentOpener, ImageLoader, ImageRefLike } from '../services'
 import type { ViewKit } from '../viewkit'
@@ -22,7 +18,6 @@ export interface AttachmentKit {
   open?: AttachmentOpener
 }
 
-/** The reference the harness's image loader consumes — only proven facts are handed over. */
 function imageRefOf(ref: AttachmentRef): ImageRefLike {
   return {
     attachmentId: ref.attachmentId,
@@ -44,28 +39,24 @@ interface Fact {
   tip?: string
 }
 
-/** The harness file card's own rule: the upper-cased extension, else the attachment's kind. */
 function typeOf(ref: AttachmentRef, t: ViewKit['t']): string {
   const ext = attachmentExtension(ref.name ?? '')
   if (ext !== '') return ext.toUpperCase().slice(0, 8)
   return ref.kind === 'image' ? t('attach.image') : t('attach.file')
 }
 
-/** Bytes through the harness's session-authorized loader, read once per id/loader. */
 function useImageSrc(attachment: AttachmentRef, load: ImageLoader | undefined): {
   src: string | null
   failed: boolean
 } {
   const [state, setState] = useState<{ src: string | null; failed: boolean }>({ src: null, failed: false })
-  // The reference is re-proven from the log on every render, so the read keys off the id and takes the current
-  // reference through a latest-ref: a row re-render must not re-read the bytes.
   const latest = useRef(attachment)
   latest.current = attachment
   const id = attachment.attachmentId
   useEffect(() => {
     if (load === undefined) {
       setState({ src: null, failed: false })
-      return undefined
+      return
     }
     let live = true
     setState({ src: null, failed: false })
@@ -78,7 +69,6 @@ function useImageSrc(attachment: AttachmentRef, load: ImageLoader | undefined): 
   return state
 }
 
-/** The figures the chat and the harness's own file card show, as label/value rows. */
 function factsOf(ref: AttachmentRef, t: ViewKit['t'], fmt: ViewKit['fmt']): Fact[] {
   const dimsOf = (w: number | undefined, h: number | undefined): string | null =>
     w !== undefined && h !== undefined ? `${w}×${h}` : null
@@ -92,23 +82,19 @@ function factsOf(ref: AttachmentRef, t: ViewKit['t'], fmt: ViewKit['fmt']): Fact
     return rows
   }
   const rows: Fact[] = []
-  // No byte size is stored for the raw raster — dims only.
   const rawDims = ref.originalDimensions !== undefined
     ? dimsOf(ref.originalDimensions.width, ref.originalDimensions.height)
     : null
   if (rawDims !== null) rows.push({ label: t('attach.raw'), value: rawDims })
   const sent = dimsOf(ref.width, ref.height)
   if (sent !== null) {
-    rows.push({
-      label: t('attach.sent'),
-      value: ref.bytes !== undefined ? `${sent} · ${fmtBytes(ref.bytes)}` : sent,
-    })
+    rows.push({ label: t('attach.sent'), value: ref.bytes !== undefined ? `${sent} · ${fmtBytes(ref.bytes)}` : sent })
   }
   const tokens = ref.width !== undefined && ref.height !== undefined
     ? estimateImageTokens(ref.width, ref.height)
     : null
   if (tokens !== null) {
-    rows.push({ label: t('attach.token'), value: `≈${fmt(tokens)}`, tip: t('attach.imageTokensTip') })
+    rows.push({ label: t('attach.token'), value: `≈${fmt(tokens)}`, tip: t('attach.imageTokensTip', { cap: MAX_IMAGE_TOKENS }) })
   }
   return rows
 }
@@ -129,14 +115,14 @@ function AttachmentCard(props: {
   return (
     <button
       type="button"
-      className={'lc-att-item hover:border-(--dsw-alias-label-dimmed) hover:bg-[var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))]'
-        + (state === 'failed' ? ' lc-att-item-failed' : '')}
-      title={name + ' · ' + hint}
+      className={`lc-att-item hover:border-(--dsw-alias-label-dimmed) hover:bg-[var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))]${
+        state === 'failed' ? ' lc-att-item-failed' : ''}`}
+      title={`${name} · ${hint}`}
       data-state={state}
       aria-busy={state === 'opening'}
       onClick={props.onOpen}
     >
-      <span className={'lc-att-thumb' + (image ? '' : ' lc-att-thumb-file')}>
+      <span className={`lc-att-thumb${image ? '' : ' lc-att-thumb-file'}`}>
         {image
           ? thumb.src !== null
             ? <img src={thumb.src} alt={name} />
@@ -151,14 +137,12 @@ function AttachmentCard(props: {
               <span className="lc-att-ext">{typeOf(attachment, t)}</span>
             </>
           )}
-        {/* The invite rides the thumbnail as a chip over a scrim, so the facts beside it never move. */}
-        <span className={'lc-att-hint' + (state === 'opening' ? ' lc-att-hint-on' : '')}>
+        <span className={`lc-att-hint${state === 'opening' ? ' lc-att-hint-on' : ''}`}>
           <span className="lc-att-hint-label">{state === 'opening' ? t('attach.loading') : hint}</span>
         </span>
       </span>
       <span className="lc-att-meta">
         <span className="lc-att-name" title={name}>{name}</span>
-        {/* An image has no extension badge on its tile, so its type keeps the row. */}
         {image ? (
           <span className="lc-att-row"><b className="lc-att-row-label">{t('attach.type')}</b>{typeOf(attachment, t)}</span>
         ) : null}
@@ -173,8 +157,6 @@ function AttachmentCard(props: {
   )
 }
 
-/** The ordered attachment block. `load`/`open` are optional: without them the cards stay metadata only (a harness
- * with no image face, a deployment with no preview column). */
 export function makeAttachmentSection(kit: ViewKit): AttachmentKit['Section'] {
   const { t, fmt } = kit
   return function AttachmentSection(props: {
@@ -185,7 +167,6 @@ export function makeAttachmentSection(kit: ViewKit): AttachmentKit['Section'] {
     const { attachments, load, open } = props
     const [pending, setPending] = useState<string | null>(null)
     const [failed, setFailed] = useState<string | null>(null)
-    // A content swap (another message's block) drops every stale state rather than acting on a stranger.
     const key = useMemo(() => attachments.map(a => a.attachmentId).join('\u0000'), [attachments])
     useEffect(() => {
       setPending(null)
@@ -209,7 +190,7 @@ export function makeAttachmentSection(kit: ViewKit): AttachmentKit['Section'] {
         <div className="lc-att-grid">
           {attachments.map((a, i) => (
             <AttachmentCard
-              key={a.attachmentId + ':' + String(i)}
+              key={`${a.attachmentId}:${String(i)}`}
               attachment={a}
               load={load}
               t={t}

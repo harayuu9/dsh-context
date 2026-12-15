@@ -1,149 +1,35 @@
-import { act, createElement as h } from 'react'
+import { act, createElement as h, type ReactElement } from 'react'
 import assert from 'node:assert/strict'
-import { afterEach, beforeEach, describe, test, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { makeAgentGraph } from '../../../src/client/components/agentGraph'
 import { DICT_EN } from '../../../src/client/i18n'
-import { resetModelPrices, setModelPricesLoader } from '../../../src/client/modelPrices'
-import type { AgentSelfStats } from '../../../src/client/agentTree'
+import { LEAD_HUE, agentForestOf, familyHue, type AgentNode } from '../../../src/client/agentTree'
 import { TestClientCtx, asClientCtx } from '../helpers/harness'
-import { blur, click, flush, focus, hover, makeKit, mount, query, queryAll, text, unhover, until, wheel } from '../helpers/kit'
+import { blur, click, flush, focus, hover, makeKit, mount, query, queryAll, text, unhover, until, wheel, silenceWindowErrors, keydown, press, textOfElement, assertElementCount, assertElementText, assertElementExists, assertElementMissing, assertTextIncludesAll, assertElementHasClasses, assertElementAttribute } from '../helpers/kit'
+import { FakeSessions, family, filterFamily, makeView, selfStats, timeline } from '../helpers/agentGraphFixtures'
+import { makeErrorBoundary } from '../../../src/client/components/errorBoundary'
+import { useEscapeClose } from '../../../src/client/components/escapeClose'
+
+describe('agentGraph', () => {
 
 const kit = makeKit()
 
-// The price book's loader stays pending by default, so no card shows a cost
-// estimate unless a test arms the fixture itself.
-beforeEach(() => {
-  resetModelPrices()
-  setModelPricesLoader(() => new Promise(() => {}))
-})
-
-afterEach(() => {
-  resetModelPrices()
-})
-
-/** The price-book fixture (the stats board specs' own): deepseek-v4-flash at $0.15/$0.6/$0.003 per 1M. */
-const PROVIDERS = {
-  deepseek: { models: { 'deepseek-v4-flash': { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } } } },
-}
-
-function timeline(total: number, requests = 0): unknown {
-  return {
-    ok: true,
-    contextWindow: 1000,
-    current: { system: 10, tools: 20, user: total, inject: 0, assistant: 0, tool: 0, total: total + 30 },
-    requests: Array.from({ length: requests }, (_, i) => ({
-      seq: i + 1, time: 0, system: 0, tools: 0, user: 0, inject: 0, assistant: 0, tool: 0, total: 1,
-    })),
-    events: [],
-    nodes: [],
-    droppedNodes: 0,
-    archive: [],
-  }
-}
-
-class FakeSessions {
-  opened: string[] = []
-  refreshed: string[] = []
-  rejectRefresh = false
-  private listeners = new Set<() => void>()
-  state: unknown
-
-  constructor(byId: Record<string, unknown>) {
-    this.state = { byId }
-  }
-
-  readonly list = {
-    getSnapshot: (): unknown => this.state,
-    subscribe: (fn: () => void): () => void => {
-      this.listeners.add(fn)
-      return () => this.listeners.delete(fn)
-    },
-  }
-
-  openSession(id: string): void {
-    this.opened.push(id)
-  }
-
-  refreshSubagents(parentSessionId: string): Promise<void> {
-    this.refreshed.push(parentSessionId)
-    return this.rejectRefresh ? Promise.reject(new Error('catalog unavailable')) : Promise.resolve()
-  }
-
-  setState(byId: Record<string, unknown>): void {
-    this.state = { byId }
-    for (const fn of this.listeners) fn()
-  }
-}
-
-function makeView(sessions: unknown, options: { locale?: 'en' | 'zh' } = {}) {
-  // The session jump rides the view owner's verb (uiWorkspace.openSession).
-  const nav = { openSession: (id: string) => (sessions as { openSession?: (id: string) => void }).openSession?.(id) }
-  const ctx = new TestClientCtx({ locale: options.locale, services: { sessions, uiWorkspace: nav } })
-  return makeAgentGraph(asClientCtx(ctx), options.locale === 'zh' ? makeKit('zh') : kit)
-}
-
-function selfStats(over: Partial<AgentSelfStats> = {}): AgentSelfStats {
-  return {
-    head: { tokens: 500, window: 1000, pct: 50, parts: [{ key: 'user', color: '#22c55e', value: 500 }] },
-    billed: 1200,
-    requests: 3,
-    durationMs: 387_000,
-    ...over,
-  }
-}
-
-function family(): Record<string, unknown> {
-  return {
-    root: {
-      displayTitle: 'Main Agent', running: true, updatedAt: 10,
-      projectionValues: { contextTimeline: timeline(200, 2) },
-    },
-    worker: {
-      parentId: 'root', origin: 'subagent', running: true, updatedAt: 8,
-      projectionValues: {
-        contextTimeline: timeline(800, 5),
-        subagent: { mode: 'continuable', label: 'worker-bee' },
-        subagentTiming: { settledMs: 42000 },
-        tokenUsage: { uncachedInputTokens: 100, outputTokens: 40, cacheReadTokens: 10, cacheWriteTokens: 0 },
-      },
-    },
-    done: {
-      parentId: 'root', origin: 'subagent', running: false, updatedAt: 6,
-      projectionValues: {
-        contextPressure: { projectedTokens: 950, contextWindow: 1000 },
-        subagent: { mode: 'one-shot' },
-        subagentTiming: { settledMs: 9000, lastTurnCompleted: true },
-      },
-    },
-  }
-}
-
 describe('AgentGraph — degrade arms', () => {
-  test('no sessions service renders nothing (and mounts/unmounts cleanly)', async () => {
-    const ctx = new TestClientCtx()
-    const View = makeAgentGraph(asClientCtx(ctx), kit)
-    const m = await mount(h(View, { sessionId: 's1', self: selfStats() }))
-    assert.equal(text(m.container), '')
-    await m.unmount()
-  })
-
-  test('a service without the list feed renders nothing', async () => {
-    const View = makeView({ open: () => {} })
-    const m = await mount(h(View, { sessionId: 's1' }))
-    assert.equal(text(m.container), '')
-    await m.unmount()
-  })
-
-  test('missing or empty session id anchors nothing', async () => {
-    const face = new FakeSessions(family())
-    const View = makeView(face)
-    const m1 = await mount(h(View, { self: selfStats() }))
-    assert.equal(text(m1.container), '')
-    await m1.unmount()
-    const m2 = await mount(h(View, { sessionId: '', self: selfStats() }))
-    assert.equal(text(m2.container), '')
-    await m2.unmount()
-    assert.deepEqual(face.refreshed, [])
+  test('renders nothing without a sessions face or a session id', async () => {
+    const noService = makeAgentGraph(asClientCtx(new TestClientCtx()), kit)
+    const View = makeView(new FakeSessions(family()))
+    for (const [Component, props] of [
+      [noService, { sessionId: 's1', self: selfStats() }],
+      [makeView({ open: () => {} }), { sessionId: 's1' }],
+      [View, { self: selfStats() }],
+      [View, { sessionId: '', self: selfStats() }],
+    ] as const) {
+      const m = await mount(h(Component, props))
+      assert.equal(text(m.container), '')
+      await m.unmount()
+    }
   })
 })
 
@@ -155,64 +41,45 @@ describe('AgentGraph — the family tree', () => {
 
     const cards = queryAll(m.container, '.lc-agent-card')
     assert.equal(cards.length, 3)
-    assert.deepEqual(face.refreshed, ['root'])
 
     const rendered = text(m.container)
-    assert.ok(rendered.includes('3 agents'))
-    assert.ok(rendered.includes('2 running'))
-    assert.ok(rendered.includes('2.3k tokens in context'))
+    assertTextIncludesAll(rendered, ['3 agents', '2 running', '2.3k tokens in context'], 'the chips count the family, the running agents, and the context tokens')
 
     const self = query(m.container, '.lc-agent-card.lc-agent-self')
     assert.equal(self.getAttribute('data-agent'), 'root')
     assert.equal(self.getAttribute('role'), null)
     assert.equal(self.getAttribute('tabindex'), null)
-    assert.ok(text(self).includes('50%'))
-    assert.ok(text(self).includes('1.2k'))
-    assert.ok(self.querySelector('.lc-agent-self-badge') !== null)
-    assert.ok(query(m.container, '[data-agent="worker"]').querySelector('.lc-agent-self-badge') === null)
+    assertTextIncludesAll(text(self), ['50%', '1.2k'], 'the self card paints its occupancy share and tokens')
+    assertElementExists(self, '.lc-agent-self-badge')
+    assertElementMissing(query(m.container, '[data-agent="worker"]'), '.lc-agent-self-badge')
 
-    const links = queryAll(m.container, 'path.lc-agents-link')
-    assert.equal(links.length, 2)
-    assert.ok(links.every(l => l.getAttribute('d')?.startsWith('M 276 ')))
-    assert.ok(links.every(l => l.getAttribute('d')?.includes(' C ')))
-    assert.equal(queryAll(m.container, 'path.lc-agents-link-live').length, 1)
-    assert.equal(queryAll(m.container, 'path.lc-agents-flow').length, 1)
-    assert.equal(queryAll(m.container, 'circle.lc-agents-joint').length, 4)
+    assertElementCount(m.container, 'path.lc-agents-link', 2)
+    assertElementCount(m.container, 'path.lc-agents-link-live', 1)
+    assertElementCount(m.container, 'path.lc-agents-flow', 1)
 
     const worker = query(m.container, '[data-agent="worker"]')
     assert.equal(worker.getAttribute('role'), 'button')
-    assert.ok(text(worker).includes('worker-bee'))
-    assert.ok(text(worker).includes('83%'))
-    assert.ok(text(worker).includes('150'))
-    assert.ok(text(worker).includes('42s'))
-    assert.equal(query(worker, '.lc-agent-meta-text').textContent, '42s · 5 steps')
-    assert.equal(query(self, '.lc-agent-meta-text').textContent, '6m27s · 3 steps')
+    assertTextIncludesAll(text(worker), ['worker-bee', '83%', '150', '42s'], 'the worker card paints its label, occupancy, billed tokens, and duration')
+    assertElementText(worker, '.lc-agent-meta-text', '42s · 5 steps')
+    assertElementText(self, '.lc-agent-meta-text', '6m27s · 3 steps')
     assert.equal(self.style.width, worker.style.width)
     assert.equal(worker.querySelectorAll('.lc-agent-bar-seg').length, 3)
 
     const done = query(m.container, '[data-agent="done"]')
-    assert.equal(query(self, '.lc-agent-state').getAttribute('data-state'), 'ongoing')
-    assert.equal(query(worker, '.lc-agent-state').getAttribute('data-state'), 'ongoing')
-    assert.equal(query(done, '.lc-agent-state').getAttribute('data-state'), 'done')
+    assertElementAttribute(self, '.lc-agent-state', 'data-state', 'ongoing')
+    assertElementAttribute(worker, '.lc-agent-state', 'data-state', 'ongoing')
+    assertElementAttribute(done, '.lc-agent-state', 'data-state', 'done')
     assert.equal(done.querySelectorAll('.lc-agent-bar-seg').length, 1)
     assert.ok(text(done).includes('—'))
-    assert.equal(query(done, '.lc-agent-meta-text').textContent, '9s')
-    assert.equal(query(done, '.lc-agent-meta').textContent, '9s95%')
+    assertElementText(done, '.lc-agent-meta-text', '9s')
+    assertElementText(done, '.lc-agent-meta', '9s95%')
 
     const inspector = query(m.container, '.lc-agents-inspector')
-    assert.ok(text(inspector).includes('Main Agent'))
-    assert.ok(text(inspector).includes('current'))
-    assert.ok(text(inspector).includes('500 / 1.0k · 50%'))
-    assert.ok(text(inspector).includes('3 steps'))
-    assert.ok(text(inspector).includes('1.2k billed'))
+    assertTextIncludesAll(text(inspector), ['Main Agent', 'current', '500 / 1.0k · 50%', '3 steps', '1.2k billed', 'User Messages', '≈500 (100%)'], 'the inspector paints identity, figures, and composition shares')
     assert.ok(!text(inspector).includes(DICT_EN['fleet.open']))
-    assert.ok(text(inspector).includes('User Messages'))
-    assert.ok(text(inspector).includes('≈500 (100%)'))
 
-    assert.equal(queryAll(m.container, '.lc-agents-legend-item').length, 9)
+    assertElementCount(m.container, '.lc-agents-legend-item', 9)
 
-    // The stage cancels a horizontal swipe it cannot consume, so the browser never reads it as a history swipe
-    // (jsdom reports zero scroll metrics, so a horizontal-dominant gesture always sits at the edge).
     const stage = query(m.container, '.lc-agents-stage')
     assert.equal(wheel(stage, 30, 0), true, 'horizontal swipe canceled at the stage edge')
     assert.equal(wheel(stage, 30, 120), false, 'vertical-dominant gestures stay with the page')
@@ -225,18 +92,19 @@ describe('AgentGraph — the family tree', () => {
     idle.root.running = false
     const View = makeView(new FakeSessions(idle))
     const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    assert.equal(query(m.container, '.lc-agent-card.lc-agent-self .lc-agent-state').getAttribute('data-state'), 'done')
+    assertElementAttribute(m.container, '.lc-agent-card.lc-agent-self .lc-agent-state', 'data-state', 'done')
     await m.unmount()
 
     const fresh = await mount(h(
       makeView(new FakeSessions({ root: { displayTitle: 'Main Agent', running: false, updatedAt: 10 } })),
       { sessionId: 'root', self: { head: null, billed: null, requests: 0 } },
     ))
-    assert.equal(queryAll(fresh.container, '.lc-agent-state').length, 0)
+    assertElementCount(fresh.container, '.lc-agent-state', 0)
+    assert.ok(!text(fresh.container).includes('tokens in context'), 'no token data at all hides the totals chip')
     await fresh.unmount()
   })
 
-  test('hover moves the inspector, click/Enter opens the session', async () => {
+  test('hover and focus move the inspector, click/Enter opens the session, and an external focusId lights the member card', async () => {
     const face = new FakeSessions(family())
     const View = makeView(face)
     const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
@@ -244,14 +112,7 @@ describe('AgentGraph — the family tree', () => {
     const worker = query(m.container, '[data-agent="worker"]')
     await hover(worker)
     const inspector = query(m.container, '.lc-agents-inspector')
-    assert.ok(text(inspector).includes('worker-bee'))
-    assert.ok(text(inspector).includes('continuable'))
-    assert.ok(text(inspector).includes('5 steps'))
-    assert.ok(text(inspector).includes('150 billed'))
-    assert.ok(text(inspector).includes('42s'))
-    assert.ok(text(inspector).includes(DICT_EN['fleet.open']))
-    assert.ok(text(inspector).includes('System Prompt'))
-    assert.ok(text(inspector).includes('≈800 (96%)'))
+    assertTextIncludesAll(text(inspector), ['worker-bee', 'continuable', '5 steps', '150 billed', '42s', DICT_EN['fleet.open'], 'System Prompt', '≈800 (96%)'], 'the inspector paints the hovered member with its figures, open affordance, and composition')
     assert.ok(worker.classList.contains('lc-agent-hover'))
     assert.ok(query(m.container, '.lc-agents-canvas').classList.contains('lc-agents-focus'))
     assert.ok(worker.classList.contains('lc-agent-on'))
@@ -260,28 +121,27 @@ describe('AgentGraph — the family tree', () => {
     const lit = queryAll(m.container, 'g.lc-agents-on')
     assert.equal(lit.length, 1)
     await unhover(worker)
-    assert.ok(text(query(m.container, '.lc-agents-inspector')).includes('Main Agent'))
-    assert.equal(queryAll(m.container, 'g.lc-agents-on').length, 0)
+    assert.ok(textOfElement(m.container, '.lc-agents-inspector').includes('Main Agent'))
+    assertElementCount(m.container, 'g.lc-agents-on', 0)
     assert.ok(!query(m.container, '.lc-agents-canvas').classList.contains('lc-agents-focus'))
 
     await hover(query(m.container, '[data-agent="root"]'))
-    assert.equal(queryAll(m.container, 'g.lc-agents-on').length, 2)
+    assertElementCount(m.container, 'g.lc-agents-on', 2)
     await unhover(query(m.container, '[data-agent="root"]'))
 
     await focus(worker)
-    assert.ok(text(query(m.container, '.lc-agents-inspector')).includes('worker-bee'))
-    assert.equal(queryAll(m.container, 'g.lc-agents-on').length, 1)
+    assert.ok(textOfElement(m.container, '.lc-agents-inspector').includes('worker-bee'))
+    assertElementCount(m.container, 'g.lc-agents-on', 1)
     await blur(worker)
-    assert.ok(text(query(m.container, '.lc-agents-inspector')).includes('Main Agent'))
+    assert.ok(textOfElement(m.container, '.lc-agents-inspector').includes('Main Agent'))
 
     await click(worker)
     assert.deepEqual(face.opened, ['worker'])
 
     await hover(query(m.container, '[data-agent="done"]'))
     const doneInspector = query(m.container, '.lc-agents-inspector')
-    assert.ok(text(doneInspector).includes('one-shot'))
-    assert.ok(text(doneInspector).includes('950 / 1.0k · 95%'))
-    assert.equal(doneInspector.querySelector('.lc-agents-inspector-parts'), null)
+    assertTextIncludesAll(text(doneInspector), ['one-shot', '950 / 1.0k · 95%'], 'the done card paints its one-shot identity and figures')
+    assertElementMissing(doneInspector, '.lc-agents-inspector-parts')
     await unhover(query(m.container, '[data-agent="done"]'))
     await act(async () => {
       query(m.container, '[data-agent="done"]').dispatchEvent(
@@ -299,15 +159,28 @@ describe('AgentGraph — the family tree', () => {
     assert.deepEqual(face.opened, ['worker', 'done'])
 
     await m.unmount()
+
+    const focused = await mount(h(View, { sessionId: 'root', self: selfStats(), focusId: 'done' }))
+    const done = query(focused.container, '[data-agent="done"]')
+    assert.ok(done.classList.contains('lc-agent-hover'), 'the focused card lights like a pointed-at one')
+    assert.ok(done.classList.contains('lc-agent-on'), 'its direct relations light too')
+    assert.ok(query(focused.container, '[data-agent="root"]').classList.contains('lc-agent-on'))
+    assert.ok(query(focused.container, '.lc-agents-canvas').classList.contains('lc-agents-focus'))
+    assertElementCount(focused.container, 'g.lc-agents-on', 1)
+    await hover(query(focused.container, '[data-agent="worker"]'))
+    assert.ok(!done.classList.contains('lc-agent-hover'), 'the live hover takes the slot')
+    await unhover(query(focused.container, '[data-agent="worker"]'))
+    assert.ok(done.classList.contains('lc-agent-hover'), 'the resting focus returns after the sweep')
+    await focused.unmount()
   })
 
-  test('list updates re-render the tree live', async () => {
+  test('list updates re-render the tree live, and a tall family offers Show all until expanded', async () => {
     const face = new FakeSessions({ root: { displayTitle: 'Main', running: false, updatedAt: 1 } })
     const View = makeView(face)
     const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
     assert.ok(text(m.container).includes('No subagents yet'))
-    assert.equal(queryAll(m.container, '.lc-agent-card').length, 1)
-    assert.ok(!query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-tall'))
+    assertElementCount(m.container, '.lc-agent-card', 1)
+    assert.ok(!query(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-tall'))
 
     await act(async () => {
       face.setState({
@@ -316,74 +189,35 @@ describe('AgentGraph — the family tree', () => {
       })
     })
     await flush()
-    assert.equal(queryAll(m.container, '.lc-agent-card').length, 2)
+    assertElementCount(m.container, '.lc-agent-card', 2)
     assert.ok(!text(m.container).includes('No subagents yet'))
     assert.ok(text(m.container).includes('2 agents'))
-    assert.equal(queryAll(m.container, '.lc-agents-toggle').length, 0)
-
+    assertElementCount(m.container, '.lc-agents-toggle', 0)
     await m.unmount()
-  })
 
-  test('a family with no token data at all hides the totals chip', async () => {
-    const View = makeView(new FakeSessions({ root: { displayTitle: 'Main', running: false, updatedAt: 1 } }))
-    const m = await mount(h(View, { sessionId: 'root', self: { head: null, billed: null, requests: 0 } }))
-    assert.ok(text(m.container).includes('1 agents'))
-    assert.ok(!text(m.container).includes('tokens in context'))
-    await m.unmount()
-  })
-
-  test('a tall family offers Show all until expanded', async () => {
     const byId: Record<string, unknown> = { root: { displayTitle: 'Main', running: false, updatedAt: 1 } }
     let parent = 'root'
     for (let i = 0; i < 4; i++) {
-      byId['level' + i] = { parentId: parent, origin: 'subagent', updatedAt: 10 }
-      parent = 'level' + i
+      byId[`level${i}`] = { parentId: parent, origin: 'subagent', updatedAt: 10 }
+      parent = `level${i}`
     }
-    for (let i = 0; i < 45; i++) byId['kid' + i] = { parentId: parent, origin: 'subagent', updatedAt: i }
-    const View = makeView(new FakeSessions(byId))
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    assert.equal(queryAll(m.container, '.lc-agent-card').length, 50)
-    assert.ok(text(m.container).includes('50 agents'))
-    assert.ok(query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-tall'))
-    assert.ok(!query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-all'))
-
-    const toggle = query<HTMLElement>(m.container, '.lc-agents-toggle')
-    assert.equal(text(toggle), 'Show all')
-    await click(toggle)
-    assert.ok(query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-all'))
-    assert.equal(text(query(m.container, '.lc-agents-toggle')), 'Show less')
-
-    await click(query<HTMLElement>(m.container, '.lc-agents-toggle'))
-    assert.ok(!query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-all'))
-    assert.equal(text(query(m.container, '.lc-agents-toggle')), 'Show all')
-
-    await m.update(h(View, { sessionId: 'other', self: selfStats() }))
+    for (let i = 0; i < 45; i++) byId[`kid${i}`] = { parentId: parent, origin: 'subagent', updatedAt: i }
+    const TallView = makeView(new FakeSessions(byId))
+    const tall = await mount(h(TallView, { sessionId: 'root', self: selfStats() }))
+    assertElementCount(tall.container, '.lc-agent-card', 50)
+    assert.ok(text(tall.container).includes('50 agents'))
+    assertElementHasClasses(tall.container, '.lc-agents-stage', ['lc-agents-stage-tall'])
+    assertElementText(tall.container, '.lc-agents-toggle', 'Show all')
+    await click(query(tall.container, '.lc-agents-toggle'))
+    assertElementHasClasses(tall.container, '.lc-agents-stage', ['lc-agents-stage-all'])
+    assertElementText(tall.container, '.lc-agents-toggle', 'Show less')
+    await click(query(tall.container, '.lc-agents-toggle'))
+    assert.ok(!query(tall.container, '.lc-agents-stage').className.includes('lc-agents-stage-all'))
+    assertElementText(tall.container, '.lc-agents-toggle', 'Show all')
+    await tall.update(h(TallView, { sessionId: 'other', self: selfStats() }))
     await flush()
-    assert.equal(queryAll(m.container, '.lc-agents-toggle').length, 0)
-    assert.ok(!query<HTMLElement>(m.container, '.lc-agents-stage').className.includes('lc-agents-stage-all'))
-    await m.unmount()
-  })
-
-  test('a rejected catalog refresh is swallowed', async () => {
-    const face = new FakeSessions(family())
-    face.rejectRefresh = true
-    const View = makeView(face)
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    await flush()
-    assert.deepEqual(face.refreshed, ['root'])
-    assert.equal(queryAll(m.container, '.lc-agent-card').length, 3)
-    await m.unmount()
-  })
-
-  test('a face without refreshSubagents still renders', async () => {
-    const face = new FakeSessions(family())
-    const bare: unknown = { list: face.list }
-    const View = makeView(bare)
-    const m = await mount(h(View, { sessionId: 'root' }))
-    assert.equal(queryAll(m.container, '.lc-agent-card').length, 3)
-    const self = query(m.container, '.lc-agent-card.lc-agent-self')
-    assert.ok(text(self).includes('23%'))
-    await m.unmount()
+    assertElementCount(tall.container, '.lc-agents-toggle', 0)
+    await tall.unmount()
   })
 
   test('stat-less nodes render dashes; zero occupancy draws no bar fill', async () => {
@@ -400,10 +234,7 @@ describe('AgentGraph — the family tree', () => {
       },
       windowless: {
         parentId: 'root', origin: 'subagent', updatedAt: 5,
-        projectionValues: {
-          contextPressure: { pressureTokens: 640 },
-          subagentTiming: { settledMs: 5000 },
-        },
+        projectionValues: { contextPressure: { pressureTokens: 640 }, subagentTiming: { settledMs: 5000 } },
       },
       flatusage: {
         parentId: 'root', origin: 'subagent', updatedAt: 6,
@@ -420,66 +251,55 @@ describe('AgentGraph — the family tree', () => {
     assert.ok(text(zero).includes('0%'))
     assert.equal(zero.querySelectorAll('.lc-agent-bar-seg').length, 0)
 
-    assert.ok(text(query(m.container, '[data-agent="longname"]')).includes('a-very-long-descriptor-label'))
+    assert.ok(textOfElement(m.container, '[data-agent="longname"]').includes('a-very-long-descriptor-label'))
 
     await hover(bare)
     const inspector = query(m.container, '.lc-agents-inspector')
     assert.ok(text(inspector).includes('bare'))
-    assert.equal(query(inspector, '.lc-agents-inspector-stats').textContent, '—')
+    assertElementText(inspector, '.lc-agents-inspector-stats', '—')
 
     await hover(query(m.container, '[data-agent="windowless"]'))
-    assert.equal(query(m.container, '.lc-agents-inspector-stats').textContent, '640 · 5s')
+    assertElementText(m.container, '.lc-agents-inspector-stats', '640 · 5s')
     const windowlessCard = query(m.container, '[data-agent="windowless"]')
     assert.ok(!text(windowlessCard).includes('%'))
-    assert.equal(query(windowlessCard, '.lc-agent-meta').textContent, '5s')
+    assertElementText(windowlessCard, '.lc-agent-meta', '5s')
 
     await hover(query(m.container, '[data-agent="flatusage"]'))
-    assert.ok(!text(query(m.container, '.lc-agents-inspector')).includes('billed'))
+    assert.ok(!textOfElement(m.container, '.lc-agents-inspector').includes('billed'))
 
-    assert.ok(text(query(m.container, '.lc-agent-card.lc-agent-self')).includes('—'))
+    assert.ok(textOfElement(m.container, '.lc-agent-card.lc-agent-self').includes('—'))
 
     await m.unmount()
   })
 
-  test('zh locale renders translated chrome', async () => {
-    const View = makeView(new FakeSessions(family()), { locale: 'zh' })
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    const rendered = text(m.container)
-    assert.ok(rendered.includes('Agent 网络'))
-    assert.ok(rendered.includes('3 个 Agent'))
-    assert.ok(rendered.includes('当前'))
-    assert.equal(query(m.container, '.lc-agent-card.lc-agent-self .lc-agent-meta-text').textContent, '6m27s · 3 步')
-    await hover(query(m.container, '[data-agent="worker"]'))
-    assert.ok(text(query(m.container, '.lc-agents-inspector')).includes('多轮'))
-    await m.unmount()
-  })
-
-  /** peak: (1M uncached × $0.15 + 0.5M output × $0.6) × DeepSeek's peak factor 2 = $0.90 (¥6.00). */
   const COST_LEDGER = { 'deepseek-official': { 'deepseek-v4-flash': { peak: { uncached: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 500_000 } } } }
+  const COST_READ = { usd: 0.9, ready: true }
 
-  test('the headline prices the consumed tokens once the price book lands', async () => {
-    setModelPricesLoader(() => Promise.resolve(PROVIDERS))
+  test('the headline shows the host cost read; a non-ready read leaves the tokens alone', async () => {
     const rows = family() as {
       worker: { projectionValues: Record<string, unknown> }
     }
-    rows.worker.projectionValues.contextTimeline = { ...(timeline(800, 5) as Record<string, unknown>), cost: COST_LEDGER }
+    rows.worker.projectionValues.contextTimeline = { ...(timeline(800, 5) as Record<string, unknown>), cost: COST_LEDGER, costRead: COST_READ }
     const byId: Record<string, unknown> = {
       ...rows,
       cold: {
         parentId: 'root', origin: 'subagent', running: false, updatedAt: 4,
-        projectionValues: { contextTimeline: { ...(timeline(100, 0) as Record<string, unknown>), cost: COST_LEDGER } },
+        projectionValues: { contextTimeline: { ...(timeline(100, 0) as Record<string, unknown>), cost: COST_LEDGER, costRead: COST_READ } },
       },
     }
     const View = makeView(new FakeSessions(byId))
     const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    await until(() => text(query(m.container, '[data-agent="worker"]')).includes('$0.90'), 'worker cost estimate')
-    assert.ok(text(query(m.container, '[data-agent="worker"]')).includes('150 · $0.90'))
-    assert.ok(text(query(m.container, '[data-agent="cold"]')).includes('1.5M · $0.90'))
+    await until(() => textOfElement(m.container, '[data-agent="worker"]').includes('$0.90'), 'worker cost read')
+    assert.ok(textOfElement(m.container, '[data-agent="worker"]').includes('150 · $0.90'))
+    assert.ok(textOfElement(m.container, '[data-agent="cold"]').includes('1.5M · $0.90'))
     await m.unmount()
 
     const ViewZh = makeView(new FakeSessions(byId), { locale: 'zh' })
     const mz = await mount(h(ViewZh, { sessionId: 'root', self: selfStats() }))
-    await until(() => text(query(mz.container, '[data-agent="worker"]')).includes('¥6.00'), 'zh cost estimate')
+    await until(() => textOfElement(mz.container, '[data-agent="worker"]').includes('¥6.00'), 'zh cost read')
+    assertTextIncludesAll(text(mz.container), ['Agent 网络', '当前', '4 个 Agent'], 'the zh kit localizes the title, the self marker, and the chips')
+    await hover(query(mz.container, '[data-agent="worker"]'))
+    assert.ok(textOfElement(mz.container, '.lc-agents-inspector').includes('多轮'), 'the zh inspector copy')
     await mz.unmount()
 
     const bare = new TestClientCtx({
@@ -487,68 +307,184 @@ describe('AgentGraph — the family tree', () => {
     })
     Object.defineProperty(bare, 'locale', { value: {} })
     const mb = await mount(h(makeAgentGraph(asClientCtx(bare), kit), { sessionId: 'root', self: selfStats() }))
-    await until(() => text(query(mb.container, '[data-agent="worker"]')).includes('$0.90'), 'usd fallback')
+    await until(() => textOfElement(mb.container, '[data-agent="worker"]').includes('$0.90'), 'usd fallback')
     await mb.unmount()
+
+    const pending = family() as {
+      worker: { projectionValues: Record<string, unknown> }
+    }
+    pending.worker.projectionValues.contextTimeline = { ...(timeline(800, 5) as Record<string, unknown>), cost: COST_LEDGER, costRead: { usd: null, ready: false } }
+    const pendingById: Record<string, unknown> = {
+      ...pending,
+      cold: {
+        parentId: 'root', origin: 'subagent', running: false, updatedAt: 4,
+        projectionValues: { contextTimeline: { ...(timeline(100, 0) as Record<string, unknown>), cost: COST_LEDGER, costRead: { usd: null, ready: false } } },
+      },
+    }
+    const mp = await mount(h(makeView(new FakeSessions(pendingById)), { sessionId: 'root', self: selfStats() }))
+    await flush()
+    assert.ok(textOfElement(mp.container, '[data-agent="worker"]').includes('150'), 'the token figure stays')
+    assert.ok(!textOfElement(mp.container, '[data-agent="worker"]').includes('$'), 'a non-ready read hides the money figure')
+    assert.ok(textOfElement(mp.container, '[data-agent="cold"]').includes('1.5M'))
+    await mp.unmount()
+  })
+})
+
+describe('AgentGraph — running-only filter', () => {
+  test('the top-right selector shows full counts for both a family and a solo agent', async () => {
+    const face = new FakeSessions(family())
+    const View = makeView(face)
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
+    const gran = queryAll(m.container, '.lc-agents-tools .lc-gran-btn')
+    assert.equal(gran.length, 2)
+    assert.equal(gran[0].textContent, 'All3')
+    assert.equal(gran[1].textContent, 'Running2')
+    assertTextIncludesAll(text(m.container), ['3 agents', '2 running'], 'the header counts the whole family and the running agents')
+    await m.unmount()
+
+    const solo = await mount(h(
+      makeView(new FakeSessions({ root: { displayTitle: 'Main Agent', running: true, updatedAt: 10 } })),
+      { sessionId: 'root', self: selfStats() },
+    ))
+    const soloGran = queryAll(solo.container, '.lc-agents-tools .lc-gran-btn')
+    assert.equal(soloGran.length, 2)
+    assert.equal(soloGran[0].textContent, 'All1')
+    assert.equal(soloGran[1].textContent, 'Running1')
+    await solo.unmount()
+  })
+
+  test('running-only keeps live nodes with their idle ancestors, dims the ancestors, and All restores every card', async () => {
+    const face = new FakeSessions(filterFamily())
+    const View = makeView(face)
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
+    assertElementCount(m.container, '.lc-agent-card', 4)
+
+    const gran = () => queryAll(m.container, '.lc-agents-tools .lc-gran-btn')
+    await click(gran()[1])
+    assert.equal(gran()[0].getAttribute('aria-pressed'), 'false')
+    assert.equal(gran()[1].getAttribute('aria-pressed'), 'true')
+    const cards = queryAll(m.container, '.lc-agent-card')
+    assert.deepEqual(cards.map(card => card.getAttribute('data-agent')), ['root', 'mate', 'mateSub'])
+    assert.ok(query(m.container, '[data-agent="mate"]').classList.contains('lc-agent-dimmed'))
+    assert.ok(!query(m.container, '[data-agent="root"]').classList.contains('lc-agent-dimmed'))
+    assert.ok(!query(m.container, '[data-agent="mateSub"]').classList.contains('lc-agent-dimmed'))
+    assertElementCount(m.container, 'path.lc-agents-link', 2)
+    assert.ok(text(m.container).includes('4 agents'), 'the chips keep the full family count')
+
+    await click(gran()[0])
+    assert.equal(gran()[0].getAttribute('aria-pressed'), 'true')
+    assertElementCount(m.container, '.lc-agent-card', 4)
+    assertElementCount(m.container, '.lc-agent-dimmed', 0)
+    await m.unmount()
+  })
+
+  test('running-only with nothing running keeps the current chain and adds the empty hint', async () => {
+    const still = family() as { root: { running: boolean }, worker: { running: boolean }, done: { running: boolean } }
+    still.root.running = false
+    still.worker.running = false
+    still.done.running = false
+    const face = new FakeSessions(still)
+    const View = makeView(face)
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
+
+    await click(queryAll(m.container, '.lc-agents-tools .lc-gran-btn')[1])
+    assert.deepEqual(queryAll(m.container, '.lc-agent-card').map(card => card.getAttribute('data-agent')), ['root'])
+    assertElementText(m.container, '.lc-empty.lc-agents-solo', 'No agents running')
+    assert.ok(text(m.container).includes('3 agents'))
+    await m.unmount()
+  })
+
+  test('switching sessions resets the filter to All', async () => {
+    const face = new FakeSessions(family())
+    const View = makeView(face)
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
+    await click(queryAll(m.container, '.lc-agents-tools .lc-gran-btn')[1])
+    assertElementCount(m.container, '.lc-agent-card', 2)
+
+    await m.update(h(View, { sessionId: 'worker', self: selfStats() }))
+    assertElementCount(m.container, '.lc-agent-card', 3)
+    assertElementAttribute(m.container, '.lc-agents-tools .lc-gran-btn', 'aria-pressed', 'true')
+    await m.unmount()
   })
 })
 
 describe('AgentGraph — the Fleet seat', () => {
-  const TEAM = {
-    members: [{ id: 'root', name: 'lead', role: 'lead' as const, phase: 'active' as const }],
-    tasks: [],
-  }
+  const TEAM = { members: [{ id: 'root', name: 'lead', role: 'lead' as const, phase: 'active' as const }], tasks: [] }
 
-  test('the team prop surfaces the chip while an explicit null wins; the pin rings its card', async () => {
-    const face = new FakeSessions(family())
-    const View = makeView(face)
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats(), team: TEAM, pinnedId: 'worker', inspector: false }))
-    assert.ok(text(m.container).includes('1 members'))
-    assert.ok(query(m.container, '[data-agent="worker"]').className.includes('lc-agent-pinned'))
-    assert.equal(queryAll(m.container, '.lc-inspector').length, 0, 'the Fleet seat paints the graph alone')
-    await m.unmount()
-
-    const m2 = await mount(h(View, { sessionId: 'root', self: selfStats(), team: null }))
-    assert.ok(!text(m2.container).includes('members ·'))
-    assert.ok(query(m2.container, '.lc-inspector') !== null)
-    await m2.unmount()
-  })
-
-  test('a teammate card leads with the roster name and carries the duty in a light line', async () => {
+  test('the team prop surfaces the chip and a teammate’s roster name; the pin rings both cards; an explicit null wins', async () => {
     const face = new FakeSessions(family())
     const View = makeView(face)
     const team = { ...TEAM, members: [...TEAM.members, { id: 'worker', name: 'architect', role: 'teammate' as const, phase: 'active' as const }] }
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats(), team, inspector: false }))
-
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats(), team, pinnedId: 'worker', inspector: false, compact: true }))
+    assert.ok(query(m.container, '.lc-agents').classList.contains('lc-agents-compact'))
+    assert.ok(text(m.container).includes('2 members'))
+    assertElementHasClasses(m.container, '[data-agent="worker"]', ['lc-agent-pinned'])
     const worker = query(m.container, '[data-agent="worker"]')
-    assert.equal(text(query(worker, '.lc-agent-member')), 'architect')
-    assert.equal(text(query(worker, '.lc-agent-duty')), 'worker-bee')
+    assert.ok(worker.getAttribute('style')?.includes('--lc-member-hue'))
+    assertElementText(worker, '.lc-agent-label', 'architect')
+    assertElementText(worker, '.lc-agent-duty', 'worker-bee')
+    assertElementText(worker, '.lc-comms-avatar', 'AR', 'the card wears the roster initials')
     const self = query(m.container, '.lc-agent-card.lc-agent-self')
-    assert.equal(queryAll(self, '.lc-agent-duty').length, 0)
+    assert.ok(self.getAttribute('style')?.includes(`--lc-member-hue: ${LEAD_HUE}`))
+    assertElementCount(self, '.lc-agent-duty', 0)
+    assertElementText(self, '.lc-comms-avatar', 'LE', 'the lead card wears the shared role initials')
+    assertElementHasClasses(self, '.lc-comms-avatar', ['lc-comms-avatar-self'], 'the self card rings its avatar')
     const done = query(m.container, '[data-agent="done"]')
-    assert.equal(text(query(done, '.lc-agent-label')), 'done')
-    assert.equal(queryAll(done, '.lc-agent-duty').length, 0)
+    assert.ok(done.getAttribute('style')?.includes('--lc-member-hue'))
+    assertElementText(done, '.lc-agent-label', 'done')
+    assertElementCount(done, '.lc-agent-duty', 0)
+    assertElementCount(m.container, '.lc-inspector', 0, 'the Fleet seat paints the graph alone')
+    await m.unmount()
+
+    const m2 = await mount(h(View, { sessionId: 'root', self: selfStats(), team: null }))
+    assert.ok(!query(m2.container, '.lc-agents').classList.contains('lc-agents-compact'))
+    assert.ok(!text(m2.container).includes('members ·'))
+    assertElementExists(m2.container, '.lc-inspector')
+    await m2.unmount()
+  })
+
+  test('a current teammate and the incoming link keep the roster hue', async () => {
+    const face = new FakeSessions(family())
+    const View = makeView(face)
+    const team = { ...TEAM, members: [...TEAM.members, { id: 'worker', name: 'architect', role: 'teammate' as const, phase: 'active' as const }] }
+    const m = await mount(h(View, { sessionId: 'worker', self: selfStats(), team, inspector: false }))
+    const worker = query(m.container, '[data-agent="worker"]')
+    assert.equal(worker.style.getPropertyValue('--lc-member-hue'), familyHue(1))
+    const targetHues = ['worker', 'done'].map(id => query(m.container, `[data-agent="${id}"]`).style.getPropertyValue('--lc-member-hue'))
+    assert.deepEqual(queryAll(m.container, 'path.lc-agents-link').map(el => el.getAttribute('stroke')), targetHues)
     await m.unmount()
   })
 
-  test('select mode: a card click highlights instead of jumping', async () => {
+  test('a controlled forest and hover stay independent of the internal model', async () => {
+    const face = new FakeSessions(family())
+    const View = makeView(face)
+    const forest = agentForestOf({ byId: family() }, 'root', selfStats())
+    const onHover = vi.fn()
+    const m = await mount(h(View, { sessionId: 'root', forest, hoverId: 'done', onHover, inspector: false }))
+    assertElementHasClasses(m.container, '[data-agent="done"]', ['lc-agent-hover'])
+    await hover(query(m.container, '[data-agent="worker"]'))
+    expect(onHover).toHaveBeenCalledWith('worker')
+    assertElementHasClasses(m.container, '[data-agent="done"]', ['lc-agent-hover'])
+    await m.unmount()
+    const hidden = await mount(h(View, { sessionId: 'root', forest: null }))
+    assert.equal(text(hidden.container), '')
+    await hidden.unmount()
+  })
+
+  test('select mode highlights instead of jumping, while open mode keeps the jump copy and the inert current card', async () => {
     const face = new FakeSessions(family())
     const View = makeView(face)
     const selected = new Array<string>()
-    const m = await mount(h(View, {
-      sessionId: 'root',
-      self: selfStats(),
-      team: TEAM,
-      inspector: false,
-      onSelect: (id: string) => { selected.push(id) },
-    }))
+    const m = await mount(h(View, { sessionId: 'root', self: selfStats(), team: TEAM, pinnedId: 'worker', inspector: false, onSelect: (id: string) => { selected.push(id) } }))
 
     assert.ok(text(m.container).includes(DICT_EN['agents.subSelect']))
-
     const self = query(m.container, '.lc-agent-card.lc-agent-self')
     assert.equal(self.getAttribute('role'), 'button')
+    assert.equal(self.getAttribute('aria-pressed'), 'false')
     await click(self)
-
     const worker = query(m.container, '[data-agent="worker"]')
+    assert.equal(worker.getAttribute('aria-pressed'), 'true')
+    assertElementAttribute(m.container, '[data-agent="done"]', 'aria-pressed', 'false')
     await click(worker)
     assert.deepEqual([...selected], ['root', 'worker'])
     assert.deepEqual(face.opened, [], 'a pick never jumps')
@@ -566,17 +502,15 @@ describe('AgentGraph — the Fleet seat', () => {
     assert.deepEqual([...selected], ['root', 'worker', 'done'])
     assert.deepEqual(face.opened, [], 'no card corner jump: the boards carry the open buttons')
     await m.unmount()
-  })
 
-  test('open mode (the sidebar seat) keeps the jump copy and the inert current card', async () => {
-    const face = new FakeSessions(family())
-    const View = makeView(face)
-    const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
-    assert.ok(text(m.container).includes(DICT_EN['agents.sub']))
-    assert.equal(query(m.container, '.lc-agent-card.lc-agent-self').getAttribute('role'), null)
-    await click(query(m.container, '[data-agent="worker"]'))
-    assert.deepEqual(face.opened, ['worker'])
-    await m.unmount()
+    const openFace = new FakeSessions(family())
+    const open = await mount(h(makeView(openFace), { sessionId: 'root', self: selfStats() }))
+    assert.ok(text(open.container).includes(DICT_EN['agents.sub']))
+    assertElementAttribute(open.container, '.lc-agent-card.lc-agent-self', 'role', null)
+    assertElementAttribute(open.container, '[data-agent="worker"]', 'aria-pressed', null)
+    await click(query(open.container, '[data-agent="worker"]'))
+    assert.deepEqual(openFace.opened, ['worker'])
+    await open.unmount()
   })
 })
 
@@ -585,7 +519,6 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     vi.unstubAllGlobals()
   })
 
-  /** A multi-category slim head (the detail payload's cold-node field). */
   function composedHead(): unknown {
     return {
       ok: true,
@@ -599,34 +532,21 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     }
   }
 
-  /** A detail payload without the head (the collections-only shape). */
   function detailValue(head: unknown): Record<string, unknown> {
-    return {
-      rev: 1,
-      ...(head !== undefined ? { head } : {}),
-      requests: [],
-      events: [],
-      nodes: [],
-      droppedNodes: 0,
-      archive: [],
-    }
+    return { rev: 1, ...(head !== undefined ? { head } : {}), requests: [], events: [], nodes: [], droppedNodes: 0, archive: [] }
   }
 
   function detailFetch(options: { reject?: boolean; head?: unknown; nullValue?: boolean; defer?: boolean } = {}) {
     const calls: string[] = []
     let release: ((value: unknown) => void) | undefined
     vi.stubGlobal('fetch', async (url: unknown, init: { body: string }) => {
-      const sessionId = (JSON.parse(String(init?.body)) as { sessionId?: unknown }).sessionId
+      const sessionId = (JSON.parse(init?.body) as { sessionId?: unknown }).sessionId
       calls.push(`${String(url)}:${String(sessionId)}`)
       if (options.reject) throw new Error('transport down')
       if (options.defer) {
         return await new Promise((resolve) => { release = resolve })
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true, value: options.nullValue ? null : detailValue(options.head) }),
-      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: options.nullValue ? null : detailValue(options.head) }) }
     })
     return { calls, release: (value: unknown) => release?.(value) }
   }
@@ -645,8 +565,6 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     assert.deepEqual(rpc.calls, ['api/dsh-context/detail:done'])
     assert.equal(query(m.container, '[data-agent="done"]').querySelectorAll('.lc-agent-bar-seg').length, 1)
 
-    // A snapshot tick while the read is in flight re-attaches the SAME
-    // pending read; its duplicate landing settles on the identity bail-out instead of re-rendering.
     await act(async () => {
       face.setState(family())
     })
@@ -666,8 +584,6 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     await flush()
     assert.deepEqual(rpc.calls, ['api/dsh-context/detail:done'])
 
-    // A remount (tab switch) resets the instance state but replays the
-    // factory-cached read: the bar recomposes with no new request.
     await m.unmount()
     const remounted = await mount(h(View, { sessionId: 'root', self: selfStats() }))
     await flush()
@@ -677,7 +593,7 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     await remounted.unmount()
   })
 
-  test('a failing fetch degrades to the pressure-only fill and never retries', async () => {
+  test('a failing fetch degrades to the pressure-only fill and retries only when the family changes', async () => {
     const rpc = detailFetch({ reject: true })
     const { View, face } = makeFetchingView()
     const m = await mount(h(View, { sessionId: 'root', self: selfStats() }))
@@ -688,11 +604,11 @@ describe('AgentGraph — cold-relative composition fetch', () => {
       face.setState(family())
     })
     await flush()
-    assert.deepEqual(rpc.calls, ['api/dsh-context/detail:done'], 'the sticky failure never re-fetches')
+    assert.deepEqual(rpc.calls, ['api/dsh-context/detail:done', 'api/dsh-context/detail:done'], 'a rejected read is not cached so the next cold tick retries')
     await m.unmount()
   })
 
-  test('a hostile head drops alone and a null value degrades the same way', async () => {
+  test('a hostile head, a null value, or an empty id degrades to the pressure-only fill (the empty id without fetching)', async () => {
     for (const options of [{ head: 'garbage' }, { nullValue: true }]) {
       const rpc = detailFetch(options)
       const { View } = makeFetchingView()
@@ -700,12 +616,10 @@ describe('AgentGraph — cold-relative composition fetch', () => {
       await flush()
       assert.deepEqual(rpc.calls, ['api/dsh-context/detail:done'])
       assert.equal(query(m.container, '[data-agent="done"]').querySelectorAll('.lc-agent-bar-seg').length, 1)
-      assert.ok(text(query(m.container, '[data-agent="done"]')).includes('95%'))
+      assert.ok(textOfElement(m.container, '[data-agent="done"]').includes('95%'))
       await m.unmount()
     }
-  })
 
-  test('a hostile empty session id degrades to the pressure-only fill without fetching', async () => {
     const rpc = detailFetch({ head: composedHead() })
     const face = new FakeSessions({
       root: { displayTitle: 'Main', running: false, updatedAt: 10 },
@@ -727,10 +641,7 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     const rpc = detailFetch({ head: composedHead(), defer: true })
     const face = new FakeSessions({
       root: { displayTitle: 'Main', running: false, updatedAt: 10 },
-      cold: {
-        parentId: 'root', origin: 'subagent', updatedAt: 2,
-        projectionValues: { subagent: { mode: 'one-shot', label: 'chill' } },
-      },
+      cold: { parentId: 'root', origin: 'subagent', updatedAt: 2, projectionValues: { subagent: { mode: 'one-shot', label: 'chill' } } },
     })
     const ctx = new TestClientCtx({ services: { sessions: face } })
     const View = makeAgentGraph(asClientCtx(ctx), kit)
@@ -747,4 +658,234 @@ describe('AgentGraph — cold-relative composition fetch', () => {
     assert.ok(text(composed).includes('60%'), 'the fold total prices against the head window')
     await m.unmount()
   })
+})
+
+describe('AgentGraph — viewport windowing', () => {
+  function chain(count: number): { nodes: AgentNode[]; edges: { from: string; to: string }[] } {
+    const nodes: AgentNode[] = []
+    const edges: { from: string; to: string }[] = []
+    for (let index = 0; index < count; index++) {
+      const id = `step-${index}`
+      nodes.push({
+        id,
+        label: id,
+        ...(index > 0 ? { parentId: `step-${index - 1}` } : {}),
+        depth: index,
+        family: 0,
+        isCurrent: index === 0,
+        running: false,
+        completed: true,
+        subagent: index > 0,
+        updatedAt: index,
+        head: null,
+        requests: 0,
+        billed: null,
+        costUsage: null,
+        durationMs: null,
+        identity: null,
+      })
+      if (index > 0) edges.push({ from: `step-${index - 1}`, to: id })
+    }
+    return { nodes, edges }
+  }
+
+  test('renders only the cards in the stage band and reveals deeper cards on scroll', async () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.push(callback); return frames.length })
+    try {
+      const { nodes, edges } = chain(70)
+      const Graph = makeAgentGraph(asClientCtx(new TestClientCtx()), kit)
+      const m = await mount(h(Graph, { forest: { nodes, edges, solo: false }, team: null }))
+      assertElementCount(m.container, '.lc-agent-card', 70, 'an unmeasured stage keeps every card')
+      const stage = query(m.container, '.lc-agents-stage')
+      Object.defineProperty(stage, 'clientHeight', { configurable: true, value: 560 })
+      let scrollTop = 0
+      Object.defineProperty(stage, 'scrollTop', { configurable: true, get: () => scrollTop, set: (next: number) => { scrollTop = next } })
+      await act(async () => { stage.dispatchEvent(new Event('scroll')) })
+      await act(async () => { for (const frame of frames.splice(0)) frame(0) })
+      const visible = queryAll(m.container, '.lc-agent-card').length
+      assert.ok(visible < 70, 'the measured stage bounds the cards')
+      assertElementExists(m.container, '[data-agent="step-0"]')
+      assertElementCount(m.container, '[data-agent="step-60"]', 0)
+      scrollTop = 10600
+      await act(async () => { stage.dispatchEvent(new Event('scroll')) })
+      await act(async () => { for (const frame of frames.splice(0)) frame(0) })
+      assertElementExists(m.container, '[data-agent="step-60"]', 'a deep card appears after scrolling')
+      assertElementCount(m.container, '[data-agent="step-0"]', 0)
+      await m.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('AgentGraph — narrow inspector', () => {
+  test('the stacked rule declares border-box sizing', () => {
+    const css = readFileSync(join(process.cwd(), 'src/client/styles/agentGraph.css'), 'utf8')
+    const stackedRule = css.match(/@container lc-card[^{]*\{[\s\S]*?\.lc-agents-inspector\.lc-inspector\s*\{([^}]*)\}/)
+    assert.ok(stackedRule, 'the stacked container block still sizes the inspector')
+    assert.match(stackedRule[1], /(?:^|;)\s*width:\s*100%\s*(?=;|$)/)
+    assert.match(stackedRule[1], /(?:^|;)\s*box-sizing:\s*border-box\s*(?=;|$)/)
+  })
+})
+})
+
+describe('errorBoundary', () => {
+
+const kit = makeKit()
+const ErrorBoundary = makeErrorBoundary(kit.t)
+
+let consoleSpy: { mockRestore: () => void } | null = null
+let silenceErrors: (() => void) | null = null
+
+afterEach(() => {
+  consoleSpy?.mockRestore()
+  consoleSpy = null
+  silenceErrors?.()
+  silenceErrors = null
+})
+
+function silenceRenderErrors(): void {
+  consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  silenceErrors = silenceWindowErrors()
+}
+
+describe('ErrorBoundary', () => {
+  test('passes children through when nothing throws', async () => {
+    const m = await mount(h(ErrorBoundary, {}, h('div', { className: 'healthy' }, 'all good')))
+    assert.equal(text(m.container), 'all good')
+    await m.unmount()
+  })
+
+  test('a render error degrades to the error card; Retry resumes a healthy child', async () => {
+    silenceRenderErrors()
+    let shouldThrow = true
+    function Bomb() {
+      if (shouldThrow) throw new Error('kaboom')
+      return h('div', { className: 'healthy' }, 'recovered')
+    }
+    const m = await mount(h(ErrorBoundary, {}, h(Bomb, {})))
+    const card = query(m.container, '.lc-error')
+    assert.ok(text(card).includes('Failed to read context data:'))
+    assertElementText(card, '.lc-error-msg', 'kaboom')
+    const retry = query(card, '.lc-error-retry')
+    assert.equal(retry.textContent, 'Retry')
+    shouldThrow = false
+    await click(retry)
+    assert.equal(text(m.container), 'recovered')
+    await m.unmount()
+  })
+
+  test('a non-Error throw is stringified into the card', async () => {
+    silenceRenderErrors()
+    function Bomb(): never {
+      throw 'string failure'
+    }
+    const m = await mount(h(ErrorBoundary, {}, h(Bomb, {})))
+    assertElementText(m.container, '.lc-error-msg', 'string failure')
+    await m.unmount()
+  })
+})
+})
+
+describe('escapeClose', () => {
+
+function Overlay(props: { active: boolean; onClose: () => void; restore?: boolean }): ReactElement {
+  useEscapeClose(props.active, props.onClose, props.restore)
+  return h('div', { className: 'overlay' })
+}
+
+function field(tag: 'input' | 'textarea', marked: boolean, value: string): HTMLInputElement | HTMLTextAreaElement {
+  const el = document.createElement(tag)
+  if (marked) el.dataset.lcClearable = ''
+  el.value = value
+  document.body.append(el)
+  return el
+}
+
+describe('useEscapeClose', () => {
+  test('Escape yields to a marked field with typed content', async () => {
+    const closes: string[] = []
+    const m = await mount(h(Overlay, { active: true, onClose: () => closes.push('close') }))
+    const markedInput = field('input', true, 'x')
+    const filled = await press(markedInput, { key: 'Escape' })
+    assert.deepEqual(closes, [], 'the field keeps the key so it can clear itself')
+    assert.equal(filled.ev.defaultPrevented, false, 'the field handler owns preventDefault, not the overlay')
+    assert.equal(filled.reachedDocument, true)
+
+    markedInput.value = ''
+    const empty = await press(markedInput, { key: 'Escape' })
+    assert.deepEqual(closes, ['close'], 'an empty field lets the overlay close')
+    assert.equal(empty.reachedDocument, false, 'the overlay consumes the close it performs')
+
+    const plainInput = field('input', false, 'x')
+    await press(plainInput, { key: 'Escape' })
+    assert.equal(closes.length, 2, 'an unmarked field never withholds the overlay close')
+
+    const markedArea = field('textarea', true, 'x')
+    await press(markedArea, { key: 'Escape' })
+    assert.equal(closes.length, 2, 'a marked textarea with content keeps the key too')
+
+    markedInput.value = 'x'
+    const modified = await press(markedInput, { key: 'Escape', shiftKey: true })
+    assert.equal(closes.length, 2, 'a modified Escape is not the dismiss gesture')
+    assert.equal(modified.reachedDocument, true)
+
+    const composing = await press(markedInput, { key: 'Escape', isComposing: true })
+    assert.equal(closes.length, 2, 'composition keeps Escape with the IME')
+    assert.equal(composing.ev.defaultPrevented, false, 'the IME default action survives')
+    assert.equal(composing.reachedDocument, false, 'the overlay does not let the key leak to the harness')
+
+    await keydown('Escape')
+    assert.equal(closes.length, 3, 'a window-level Escape still closes')
+
+    markedInput.remove()
+    plainInput.remove()
+    markedArea.remove()
+    await m.unmount()
+  })
+
+  test('only the topmost open layer consumes Escape', async () => {
+    const closes: string[] = []
+    function Layers(props: { outer: boolean; inner: boolean }): ReactElement {
+      useEscapeClose(props.outer, () => closes.push('outer'))
+      useEscapeClose(props.inner, () => closes.push('inner'))
+      return h('div')
+    }
+    const m = await mount(h(Layers, { outer: true, inner: true }))
+    try {
+      await keydown('Escape')
+      assert.deepEqual(closes, ['inner'])
+      await m.update(h(Layers, { outer: true, inner: false }))
+      await keydown('Escape')
+      assert.deepEqual(closes, ['inner', 'outer'])
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  test('a layer restores the pre-open focus on close unless it opted out', async () => {
+    const trigger = document.createElement('button')
+    document.body.append(trigger)
+    trigger.focus()
+    const closes: string[] = []
+    const m = await mount(h(Overlay, { active: true, onClose: () => closes.push('close') }))
+    try {
+      await keydown('Escape')
+      assert.deepEqual(closes, ['close'])
+      await m.update(h(Overlay, { active: false, onClose: () => closes.push('close') }))
+      assert.equal(document.activeElement, trigger, 'the Escape close restores focus')
+
+      await m.update(h(Overlay, { active: true, onClose: () => closes.push('close'), restore: false }))
+      const other = field('input', false, '')
+      other.focus()
+      await m.update(h(Overlay, { active: false, onClose: () => closes.push('close'), restore: false }))
+      assert.equal(document.activeElement, other, 'an opted-out layer leaves focus alone')
+      other.remove()
+    } finally {
+      await m.unmount()
+      trigger.remove()
+    }
+  })
+})
 })

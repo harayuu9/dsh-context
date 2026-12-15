@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type ReactElement, type RefObject } from 'react'
+import { useRef, type KeyboardEvent, type ReactElement, type ReactNode, type RefObject } from 'react'
 import { IconClose } from '../primitives'
 
 export interface ClearableInputProps {
@@ -6,12 +6,13 @@ export interface ClearableInputProps {
   onChange: (value: string) => void
   className: string
   placeholder: string
-  /** Accessible name; defaults to the placeholder. */
   label?: string
   clearLabel: string
   type?: 'search' | 'text'
   onKeyDown?: (ev: KeyboardEvent<HTMLInputElement>) => void
   inputRef?: RefObject<HTMLInputElement>
+  trailing?: ReactNode
+  combobox?: { controls: string; active?: string }
 }
 
 export function isClearableField(target: EventTarget | null): target is HTMLInputElement | HTMLTextAreaElement {
@@ -27,7 +28,6 @@ export function isBareEscape(ev: Pick<KeyboardEvent, 'key' | 'altKey' | 'ctrlKey
   return ev.key === 'Escape' && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey
 }
 
-/** ESC clears typed content and stays in the field; an empty field lets ESC reach the host overlay. */
 export function clearOnEscape(
   ev: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
   clear: () => void,
@@ -38,12 +38,11 @@ export function clearOnEscape(
   clear()
 }
 
-/** The shared clear control: its wrapper owns the position; the owner only supplies the label and action. */
 export function ClearButton(props: { label: string; onClick: () => void; className?: string }): ReactElement {
   return (
     <button
       type="button"
-      className={'lc-searchbox-x' + (props.className !== undefined ? ' ' + props.className : '')}
+      className={`lc-searchbox-x${props.className !== undefined ? ` ${props.className}` : ''}`}
       title={props.label}
       aria-label={props.label}
       onMouseDown={(ev) => { ev.preventDefault() }}
@@ -54,18 +53,21 @@ export function ClearButton(props: { label: string; onClick: () => void; classNa
   )
 }
 
-/** The wrapper is the flex item; base.css sizes it off the input class, so a new field needs its own wrapper rule. */
 export function ClearableInput(props: ClearableInputProps): ReactElement {
   const ownRef = useRef<HTMLInputElement>(null)
   const ref = props.inputRef ?? ownRef
   const filled = props.value !== ''
+  const hasTrailing = props.trailing !== undefined && props.trailing !== null
+  const clear = filled ? (
+    <ClearButton label={props.clearLabel} onClick={() => { props.onChange(''); ref.current?.focus() }} />
+  ) : null
   const handleKeyDown = (ev: KeyboardEvent<HTMLInputElement>): void => {
     props.onKeyDown?.(ev)
     if (ev.defaultPrevented) return
     clearOnEscape(ev, () => { props.onChange('') })
   }
   return (
-    <span className={'lc-searchbox' + (filled ? ' lc-searchbox-on' : '')}>
+    <span className={`lc-searchbox${filled ? ' lc-searchbox-on' : ''}${hasTrailing ? ' lc-searchbox-with-tools' : ''}`}>
       <input
         ref={ref}
         type={props.type ?? 'text'}
@@ -74,12 +76,17 @@ export function ClearableInput(props: ClearableInputProps): ReactElement {
         placeholder={props.placeholder}
         aria-label={props.label ?? props.placeholder}
         data-lc-clearable=""
+        role={props.combobox === undefined ? undefined : 'combobox'}
+        aria-expanded={props.combobox === undefined ? undefined : true}
+        aria-controls={props.combobox?.controls}
+        aria-activedescendant={props.combobox?.active}
+        aria-autocomplete={props.combobox === undefined ? undefined : 'list'}
         onChange={(ev) => { props.onChange(ev.target.value) }}
         onKeyDown={handleKeyDown}
       />
-      {filled ? (
-        <ClearButton label={props.clearLabel} onClick={() => { props.onChange(''); ref.current?.focus() }} />
-      ) : null}
+      {hasTrailing
+        ? <span className="lc-searchbox-tools">{props.trailing}{clear}</span>
+        : clear}
     </span>
   )
 }

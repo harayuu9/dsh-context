@@ -1,12 +1,9 @@
-// Durable session-event envelope builders; shapes mirror the harness's durable vocabulary (`SessionEventMap` plus
-// declaration-merged `compaction/*`), minus fields the fold never reads.
-
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { TimelineEvent } from '../../../src/host/fold'
 import type { ContentBlock, MessageSource } from '../../../src/host/pricing'
 
 let clock = 0
 
-/** Monotonic timestamps keep folded records time-ordered. */
 export function at(time?: number): number {
   clock += 1000
   return time ?? clock
@@ -29,7 +26,6 @@ export function requestContext(seq: number, data?: Record<string, unknown>): Tim
   return { type: 'request/context', seq, time: at(), ...(data === undefined ? {} : { data }) }
 }
 
-/** `user/message`: the durable payload IS the message (`deriveEventMessage` returns `data`). */
 export function userMessage(seq: number, content: ContentBlock[], source?: MessageSource | null, opts: {
   time?: number
   surfaceOp?: TimelineEvent['surfaceOp']
@@ -69,12 +65,9 @@ export function stepEnd(seq: number, opts: { time?: number } = {}): TimelineEven
   return { type: 'step/end', seq, time: at(opts.time) }
 }
 
-/** `tool/result`: the model-visible message rides `data.message` (lifted `toolCallId`/`isError`), whose tool
- * source carries the callId the fold pairs on. */
 export function toolResult(seq: number, opts: {
   callId: string
   content: ContentBlock[]
-  /** The durable error mark: `message.isError`. */
   error?: boolean
   meta?: unknown
   time?: number
@@ -91,12 +84,10 @@ export function toolResult(seq: number, opts: {
   return { type: 'tool/result', seq, time: at(opts.time), data, surfaceOp: 'append' }
 }
 
-/** assistant/message: the durable payload nests the message under `data.message`. */
 export function assistantMessage(seq: number, opts: {
   turn?: number
   step?: number
   content?: ContentBlock[]
-  /** Widened: hostile fixtures ride the same field (the fold re-proves every bucket). */
   usage?: Record<string, unknown>
   stream?: unknown
   time?: number
@@ -110,19 +101,13 @@ export function assistantMessage(seq: number, opts: {
   return { type: 'assistant/message', seq, time: at(opts.time), data, surfaceOp: opts.surfaceOp ?? 'append' }
 }
 
-/** assistant/attempt: a settled model attempt that committed no surface message. */
 export function assistantAttempt(seq: number, opts: {
   turn?: number
   step?: number
   stream?: unknown
   time?: number
 }): TimelineEvent {
-  return {
-    type: 'assistant/attempt',
-    seq,
-    time: at(opts.time),
-    data: { turn: opts.turn, step: opts.step, stream: opts.stream },
-  }
+  return { type: 'assistant/attempt', seq, time: at(opts.time), data: { turn: opts.turn, step: opts.step, stream: opts.stream } }
 }
 
 export function systemMessage(seq: number, opts: {
@@ -157,7 +142,6 @@ export function planMode(seq: number, data?: Record<string, unknown>): TimelineE
   return { type: 'plan/mode', seq, time: at(), ...(data === undefined ? {} : { data }) }
 }
 
-/** `session/end-seed`: the fork/seed boundary marker; `data` widened for hostile fixtures. */
 export function endSeed(seq: number, data?: unknown): TimelineEvent {
   return { type: 'session/end-seed', seq, time: at(), ...(data === undefined ? {} : { data }) as Record<string, unknown> }
 }
@@ -166,7 +150,6 @@ export function foreign(seq: number, type = 'todo/write'): TimelineEvent {
   return { type, seq, time: at(), data: {} }
 }
 
-/** A nested PTC (Code Mode) dispatch STARTING inside a run_code program. */
 export function codeDispatchStart(seq: number, opts: {
   rootCallId?: unknown
   parentCallId?: unknown
@@ -189,7 +172,6 @@ export function codeDispatchStart(seq: number, opts: {
   }
 }
 
-/** A job registration (the 0.2.1 line's precise spawn instant). */
 export function jobRegistered(seq: number, opts: {
   jobId?: unknown
   callId?: unknown
@@ -211,7 +193,6 @@ export function jobRegistered(seq: number, opts: {
   }
 }
 
-/** A job settlement (the 0.2.1 line's precise outcome). */
 export function jobSettled(seq: number, opts: {
   jobId?: unknown
   callId?: unknown
@@ -240,7 +221,6 @@ export function jobSettled(seq: number, opts: {
   }
 }
 
-/** A nested PTC (Code Mode) dispatch settling inside a run_code program. */
 export function codeDispatch(seq: number, opts: {
   rootCallId?: unknown
   parentCallId?: unknown
@@ -265,4 +245,45 @@ export function codeDispatch(seq: number, opts: {
       content: opts.content ?? [],
     },
   }
+}
+
+export function canonicalLog(): TimelineEvent[] {
+  return [
+    header(1, {
+      tools: [{ name: 'bash', description: 'run a command' }],
+      config: { model: 'deepseek-v4-flash', provider: 'deepseek', reasoningEffort: 'max' },
+    }),
+    systemMessage(2),
+    requestContext(3, { contextWindow: 128000 }),
+    stepStart(4),
+    userMessage(5, [{ type: 'text', text: 'hello there' }], { kind: 'user' }),
+    assistantMessage(6, { turn: 1, step: 0, usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 3 } }),
+    toolCall(7, { callId: 'c1', name: 'bash' }),
+    toolResult(8, { callId: 'c1', content: [{ type: 'text', text: 'ok' }] }),
+    stepEnd(9),
+    assistantMessage(10, { turn: 1, step: 1, usage: { inputTokens: 20, outputTokens: 8 } }),
+    compaction(11, 'summary', { shadowedTokenCount: 12, shadowedSeqs: [5] }),
+    planMode(12, { active: true }),
+  ]
+}
+
+export function manyEvents(count: number): TimelineEvent[] {
+  const events: TimelineEvent[] = [header(1, { model: 'deepseek-v4-flash', provider: 'deepseek' })]
+  for (let seq = 2; seq <= count; seq++) {
+    events.push(seq % 2 === 0
+      ? userMessage(seq, [{ type: 'text', text: `question ${seq}` }], { kind: 'user' })
+      : assistantMessage(seq, { turn: seq, step: seq, usage: { inputTokens: 10, outputTokens: 5 } }))
+  }
+  return events
+}
+
+export function appendRealEnvelopes(session: Session): void {
+  session.append('request/header', { header: { config: { model: 'deepseek-v4-flash', provider: 'deepseek' } }, reason: 'initial' })
+  session.append('user/message', { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } as never, { surfaceOp: 'append' })
+  session.append('assistant/message', {
+    turn: 1,
+    step: 0,
+    message: { content: [{ type: 'text', text: 'hello' }] },
+    usage: { inputTokens: 10, outputTokens: 5 },
+  } as never, { surfaceOp: 'append' })
 }

@@ -1,12 +1,18 @@
-// Shared rig for the backfill specs: the trigger route box, the log capture, and the fake cold-path faces.
-
 import assert from 'node:assert/strict'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { BACKFILL_ROUTE } from '../../../src/host/backfill'
 
+export const FAST_PACING = {
+  now: () => performance.now(),
+  sleep: () => Promise.resolve(),
+  minRestMs: 1,
+  workBudgetMs: 1_000_000,
+  roundPauseMs: 1,
+}
+
 export async function until<T>(read: () => T | undefined, message: string): Promise<T> {
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 2_000; i++) {
     const value = read()
     if (value !== undefined) return value
     await new Promise(resolve => setTimeout(resolve, 1))
@@ -20,7 +26,6 @@ export interface RouteBox {
 }
 
 export async function trigger(route: RouteBox): Promise<Response> {
-  // The route half registers on cordis's deferred inject — settle first.
   for (let i = 0; i < 300 && route.fetch === undefined; i++) {
     await new Promise(resolve => setTimeout(resolve, 1))
   }
@@ -35,7 +40,6 @@ export interface LogLine {
 
 export function captureLogs(ctx: Context): LogLine[] {
   const lines: LogLine[] = []
-  // Lift every source's threshold to debug: the default exporter drops warn/debug records before they reach the sink.
   ctx.logger.exporter({
     levels: { root: 3, 'dsh-context': 3 },
     export(message) {
@@ -45,8 +49,6 @@ export function captureLogs(ctx: Context): LogLine[] {
   return lines
 }
 
-/** One format-refusal face of the persistence seam: the format edge throws `SessionFormatUnsupportedMigrationError`,
- * translated (with the source-unchanged suffix) into `SessionFormatUnsupportedError`; the pass classifies BOTH alike. */
 export function unsupportedFormatError(name: string): Error {
   const error = new Error(
     'subagent/descriptor 0 uses unsupported descriptor version 2'
@@ -77,13 +79,18 @@ export interface FakeState {
   failReads: Map<string, unknown>
 }
 
-export function arm(ctx: Context, state: FakeState): RouteBox {
-  const route: RouteBox = {}
-  ctx.provide('connection', connectionOf(route))
-  ctx.provide('sessionQuery', {
-    listSessions: async () => state.listed,
-  })
-  ctx.provide('sessionProjectionCache', {
+export interface ColdFaceOverrides {
+  sessionQuery?: unknown
+  sessionProjectionCache?: unknown
+  sessionPersistence?: unknown
+  sessions?: unknown
+}
+
+export function coldFaces(ctx: Context, state: FakeState, overrides: ColdFaceOverrides = {}): void {
+  const face = (name: keyof ColdFaceOverrides, fallback: object): object =>
+    name in overrides ? overrides[name] as object : fallback
+  ctx.provide('sessionQuery', face('sessionQuery', { listSessions: async () => state.listed }))
+  ctx.provide('sessionProjectionCache', face('sessionProjectionCache', {
     cachedSnapshot: (header: { id: string }) =>
       state.served.has(header.id)
         ? { asOfSeq: 0, values: { contextActivity: { days: {} }, contextTimeline: { ok: true } } }
@@ -92,8 +99,8 @@ export function arm(ctx: Context, state: FakeState): RouteBox {
       state.coldSnapshots.push(header.id)
       return { asOfSeq: 0, values: {} }
     },
-  })
-  ctx.provide('sessionPersistence', {
+  }))
+  ctx.provide('sessionPersistence', face('sessionPersistence', {
     open: async (id: string) => {
       state.coldReads.push(id)
       if (state.failReads.has(id)) throw state.failReads.get(id)
@@ -105,18 +112,25 @@ export function arm(ctx: Context, state: FakeState): RouteBox {
         close: async () => {},
       }
     },
-  })
-  ctx.provide('sessions', { get: (id: string) => (state.live.has(id) ? { id } : undefined) })
+  }))
+  ctx.provide('sessions', face('sessions', { get: (id: string) => (state.live.has(id) ? { id } : undefined) }))
+}
+
+export function arm(ctx: Context, state: FakeState, overrides: ColdFaceOverrides = {}): RouteBox {
+  const route: RouteBox = {}
+  ctx.provide('connection', connectionOf(route))
+  coldFaces(ctx, state, overrides)
   return route
 }
 
 export function fakeState(listed: unknown): FakeState {
-  return {
-    listed,
-    served: new Set(),
-    live: new Set(),
-    coldReads: [],
-    coldSnapshots: [],
-    failReads: new Map(),
-  }
+  return { listed, served: new Set(), live: new Set(), coldReads: [], coldSnapshots: [], failReads: new Map() }
+}
+
+export function assertIssueDetail(issues: { id: string; reason: string }[] | undefined, firstId: string): void {
+  assert.equal(issues?.length, 16, 'the detail stays bounded')
+  assert.equal(issues?.[0].id, firstId)
+  const reason = issues?.[0].reason ?? ''
+  assert.ok(reason.endsWith('…'))
+  assert.equal(reason.length, 181)
 }

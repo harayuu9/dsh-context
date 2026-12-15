@@ -1,47 +1,117 @@
-/** Inject/model-switch reuse the harness's shared icon set (a platform seed word); compaction/prune keep the ✂
- * marker — no shared glyph exists for them. */
-
-import { useEffect, useLayoutEffect, useRef, type ReactElement } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, type ReactElement } from 'react'
 import type { ContextEventRecord } from '../../shared/types'
 import { IconBranch, IconPlus } from '../primitives'
+import { formLabelOf, modeLabelOf } from '../labels'
+import { MilestoneIcon } from './milestoneIcons'
+import type { MilestoneKind } from './timelineMilestones'
 import type { Translate } from '../i18n'
 import type { DetailState } from '../timelineSource'
 import type { ViewKit } from '../viewkit'
 import { makeDetailNote } from './detailNote'
+import { LoadingLane } from './skeleton'
+import { remoteStateOf } from './useRemoteState'
+import { useSurfaceWindow } from './useRowWindow'
 
-const EVENT_ICONS: Record<string, string> = { compaction: '✂', prune: '✂', mode: '⇄' }
+export const EVENT_KINDS = ['inject', 'compaction', 'prune', 'model'] as const
+
+export const EVENT_FILTERS = ['all', ...EVENT_KINDS] as const
+
+export type EventKindFilter = (typeof EVENT_FILTERS)[number]
+
+export function eventFilterLabelOf(t: Translate, filter: EventKindFilter): string {
+  return t(filter === 'model' ? 'kind.modelSwitch' : `kind.${filter}`)
+}
+
+const EVENT_ICONS: Record<string, string> = { mode: '⇄' }
+
+const EVENT_ROW_ESTIMATE = 25
+
+const eventRowSize = (): number => EVENT_ROW_ESTIMATE
+
+const WORKFLOW_ICON_KINDS: Partial<Record<ContextEventRecord['kind'], MilestoneKind>> = {
+  'goal-create': 'goal-create',
+  'goal-complete': 'goal-complete',
+  'todo-add': 'todo-add',
+  'todo-done': 'todo-done',
+  ask: 'ask',
+  'team-task-create': 'team-task-create',
+  'team-task-complete': 'team-task-complete',
+}
 
 export interface EventListProps {
   events: ContextEventRecord[]
-  /** The timeline source's detail state: with no events, `loading`/`failed` replace the empty claim — an
-   * un-fetched list is not an empty one. */
   state?: DetailState
   onRetry?: () => void
-  /** A jumpable row's click: an injection reveals its item, a compaction/prune pins the step it landed on. */
   onEventFocus?: (ev: ContextEventRecord) => void
-  /** Whether a jumpable row has a landing spot (a boundary row past the retained log has none); absent = all link. */
   canEventFocus?: (ev: ContextEventRecord) => boolean
+}
+
+export interface EventLabelParts {
+  lead: string
+  tail: string
+}
+
+function agentOf(ev: ContextEventRecord): string | undefined {
+  return ev.agent !== undefined && ev.agent !== '' ? ev.agent : undefined
+}
+
+function noticeAgentOf(ev: ContextEventRecord): string | undefined {
+  const agent = agentOf(ev)
+  return ev.form === 'notice' ? agent : undefined
+}
+
+function eventTipOf(ev: ContextEventRecord): string | undefined {
+  if (ev.detail === undefined || ev.detail === '') return undefined
+  return noticeAgentOf(ev) !== undefined ? ev.detail : undefined
 }
 
 export function makeEventText(t: Translate): {
   eventLabel: (ev: ContextEventRecord) => string
+  eventLabelParts: (ev: ContextEventRecord) => EventLabelParts
   eventAt: (ev: ContextEventRecord) => string | null
 } {
-  function eventLabel(ev: ContextEventRecord): string {
-    if (ev.kind === 'compaction') return t('ev.compaction', { n: ev.count || 0 })
-    if (ev.kind === 'prune') return t('ev.prune')
-    if (ev.kind === 'model') return t('ev.model', { a: ev.from || '?', b: ev.to || '?' })
-    if (ev.kind === 'mode') return t('ev.mode.' + (ev.name || '?'))
-    // The kind union narrows to 'inject' here; a new kind breaks the compile (sub/form/name are inject-only), forcing a label.
-    if (ev.sub === 'skill') return t('ev.skill', { name: ev.name || '?' })
-    const base = t('form.' + (ev.form || 'context'))
-    let label = ev.name ? base + ' · ' + ev.name : base
-    if (ev.detail) label += ' · ' + ev.detail
-    return label
+  function labelParts(ev: ContextEventRecord): EventLabelParts {
+    if (ev.kind === 'compaction') return { lead: '', tail: t('ev.compaction', { n: ev.count || 0 }) }
+    if (ev.kind === 'prune') return { lead: '', tail: t('ev.prune') }
+    if (ev.kind === 'model') return { lead: '', tail: t('ev.model', { a: ev.from || '?', b: ev.to || '?' }) }
+    if (ev.kind === 'mode') return { lead: '', tail: modeLabelOf(t, ev.name) }
+    if (ev.kind === 'agent') {
+      return { lead: t('ev.agentSpawn'), tail: (ev.name ? ` · ${ev.name}` : '') + (ev.detail ? ` · ${ev.detail}` : '') }
+    }
+    if (ev.kind === 'goal-create' || ev.kind === 'goal-complete' || ev.kind === 'team-task-complete') {
+      return { lead: t(`timeline.ms.${ev.kind}`), tail: ev.name ? ` · ${ev.name}` : '' }
+    }
+    if (ev.kind === 'todo-add') {
+      const count = ev.count ?? 1
+      return { lead: t('timeline.ms.todo-add'), tail: count > 1 ? ` · ×${String(count)}` : '' }
+    }
+    if (ev.kind === 'team-task-create') return { lead: t('timeline.ms.team-task-create'), tail: '' }
+    if (ev.kind === 'todo-done' || ev.kind === 'ask') {
+      const items = ev.items ?? []
+      const count = ev.count ?? items.length
+      const missing = Math.max(0, count - items.length)
+      return {
+        lead: t(`timeline.ms.${ev.kind}`),
+        tail: (count > 1 ? ` · ×${String(count)}` : '')
+          + (items.length > 0 ? ` · ${items.join(', ')}` : '')
+          + (missing > 0 ? ` +${String(missing)}` : ''),
+      }
+    }
+    if (ev.sub === 'skill') return { lead: t('ev.skillLead'), tail: ` · ${ev.name || '?'}` }
+    const agent = agentOf(ev)
+    return {
+      lead: formLabelOf(t, ev.form),
+      tail: (ev.name ? ` · ${ev.name}` : '')
+        + (ev.detail && noticeAgentOf(ev) === undefined ? ` · ${ev.detail}` : '')
+        + (agent !== undefined ? ` · ${agent}` : ''),
+    }
   }
 
-  /** Boundary events (compaction/prune) label the GAP they sit in — same-turn 'T2 S3→4', cross-turn
-   * 'T50 S8 → T51 S1'; other kinds keep their single point; no turn/step (in flight) → null. */
+  function eventLabel(ev: ContextEventRecord): string {
+    const { lead, tail } = labelParts(ev)
+    return lead + tail
+  }
+
   function eventAt(ev: ContextEventRecord): string | null {
     if (ev.kind === 'compaction' || ev.kind === 'prune') {
       if (typeof ev.turn === 'number' && typeof ev.step === 'number') {
@@ -59,77 +129,109 @@ export function makeEventText(t: Translate): {
     return null
   }
 
-  return { eventLabel, eventAt }
+  return { eventLabel, eventLabelParts: labelParts, eventAt }
 }
 
-/** Set native `title` on labels whose text overflows (the styled tips cover cards; a plain ellipsis row still needs the
- * native fallback). Reads/writes stay separate and callers gate WHEN this runs, so it never becomes a per-render forced layout. */
 function syncTitles(root: HTMLElement): void {
-  for (const el of root.querySelectorAll<HTMLElement>('.lc-event-label')) {
-    el.title = el.scrollWidth > el.clientWidth ? el.textContent || '' : ''
+  const labels = root.querySelectorAll<HTMLElement>('.lc-event-label')
+  const clipped: HTMLElement[] = []
+  for (const el of labels) {
+    if (el.scrollWidth > el.clientWidth) clipped.push(el)
+  }
+  for (const el of labels) {
+    el.title = el.getAttribute('data-tip') ?? ''
+  }
+  for (const el of clipped) {
+    const tip = el.getAttribute('data-tip')
+    const label = el.textContent || ''
+    el.title = tip === null ? label : `${label}\n${tip}`
   }
 }
 
 export function makeEventList(kit: ViewKit): (props: EventListProps) => ReactElement {
-  const { t, fmt, fmtTime, eventLabel, eventAt } = kit
+  const { t, fmt, fmtTime, eventLabelParts, eventAt } = kit
   const DetailNote = makeDetailNote(kit)
-  // The lane both row shapes share; its 92px basis reservation covers icon + gap + the widest kind chip in both locales.
   const labelClass = 'lc-event-label flex-1 @max-[380px]/lc-card:basis-[calc(100%-92px)]'
   return function EventList(props: EventListProps): ReactElement {
-    // Hooks stay unconditional (Rules of Hooks): events going empty → non-empty in one mounted instance must not
-    // grow the hook count — an early return above these hooks is a React #310 class bug.
     const rootRef = useRef<HTMLDivElement | null>(null)
-    // Truncation titles ride a resize listener plus an events-driven resync: this effect MUST NOT run on every
-    // render — a plain re-render would force one synchronous layout per label and rebind the listener.
+    const sorted = useMemo(() => props.events.slice().reverse(), [props.events])
+    const getKey = useCallback((index: number): string => {
+      const ev = sorted[index]
+      return `${String(ev.seq)}:${String(ev.ord ?? '')}:${ev.kind}`
+    }, [sorted])
+    const scope = useSurfaceWindow(rootRef, { count: sorted.length, getKey, estimateSize: eventRowSize, overscan: 240, seed: 10 })
     useLayoutEffect(() => {
       const root = rootRef.current
       if (!root) return
       syncTitles(root)
-    }, [props.events])
+    }, [props.events, scope.from, scope.to])
     useEffect(() => {
+      let frame = 0
       const onResize = (): void => {
-        const root = rootRef.current
-        if (root !== null) syncTitles(root)
+        if (frame !== 0) return
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          const root = rootRef.current
+          if (root !== null) syncTitles(root)
+        })
       }
       window.addEventListener('resize', onResize)
-      return () => { window.removeEventListener('resize', onResize) }
-    }, [])
-    if (props.events.length === 0) {
-      if (props.state === 'loading') return <DetailNote state="loading" className="lc-empty lc-lane" />
-      if (props.state === 'failed' && props.onRetry !== undefined) {
-        return <DetailNote state="failed" onRetry={props.onRetry} className="lc-empty lc-lane" />
+      return () => {
+        window.removeEventListener('resize', onResize)
+        if (frame !== 0) cancelAnimationFrame(frame)
       }
-      return <div className="lc-empty lc-lane">{t('events.empty')}</div>
-    }
-    const sorted = props.events.slice().reverse()
+    }, [])
+    const remote = remoteStateOf(props.events.length, props.state, props.onRetry)
+    if (remote.kind === 'loading') return <LoadingLane />
+    if (remote.kind === 'failed') return <DetailNote state="failed" onRetry={remote.retry} className="lc-empty lc-lane" />
+    if (remote.kind === 'empty') return <div className="lc-empty lc-lane">{t('events.empty')}</div>
     return (
-      <div className="lc-events" ref={rootRef}>
-        {sorted.map((ev) => {
-          const label = eventLabel(ev)
+      <div className="lc-events" ref={rootRef} onKeyDown={scope.onKeyDown}>
+        {scope.topPad > 0 ? <div className="lc-row-pad" style={{ height: scope.topPad }} aria-hidden="true" /> : null}
+        {sorted.slice(scope.from, scope.to + 1).map((ev, offset) => {
+          const index = scope.from + offset
+          const key = getKey(index)
+          const { lead, tail } = eventLabelParts(ev)
           const at = eventAt(ev)
-          const glyph = ev.kind === 'inject' ? <IconPlus />
-            : ev.kind === 'model' ? <IconBranch />
-              : EVENT_ICONS[ev.kind] || '•'
-          // Key on the durable seq alone: the list renders newest-first, so a fresh event lands at index 0 and an
-          // index-bearing key would shift EVERY existing row's key — a full-list remount on every push.
-          // Narrow cards (phone panes): the row wraps, folding the meta tail onto line 2 instead of crushing
-          // the label into a scrollbar.
-          const jumpable = ev.kind === 'inject' || ev.kind === 'compaction' || ev.kind === 'prune'
+          const workflowIcon = WORKFLOW_ICON_KINDS[ev.kind]
+          const glyph = workflowIcon !== undefined ? <MilestoneIcon kind={workflowIcon} />
+            : ev.kind === 'agent' ? <MilestoneIcon kind="spawn" />
+              : ev.kind === 'compaction' ? <MilestoneIcon kind="compaction" />
+                : ev.kind === 'prune' ? <MilestoneIcon kind="prune" />
+                  : ev.kind === 'inject' ? <IconPlus />
+                    : ev.kind === 'model' ? <IconBranch />
+                      : EVENT_ICONS[ev.kind] || '•'
+          const jumpable = workflowIcon !== undefined
+            || ev.kind === 'inject' || ev.kind === 'compaction' || ev.kind === 'prune' || ev.kind === 'agent'
           const reveal = jumpable && (props.canEventFocus === undefined || props.canEventFocus(ev))
             ? props.onEventFocus
             : undefined
+          const label = lead === '' ? tail : <><b>{lead}</b>{tail}</>
+          const tip = eventTipOf(ev)
           return (
-            <div key={ev.seq} className="lc-event @max-[380px]/lc-card:flex-wrap">
-              <span className={'lc-event-icon lc-event-' + ev.kind}>{glyph}</span>
-              <span className={'lc-kind lc-kind-' + ev.kind}>{t('kind.' + ev.kind)}</span>
+            <div key={key} ref={scope.measure(key)} className="lc-event @max-[380px]/lc-card:flex-wrap">
+              <span className={`lc-event-icon lc-event-${ev.kind}`}>{glyph}</span>
+              <span className={`lc-kind lc-kind-${ev.kind}`}>{t(`kind.${ev.kind}`)}</span>
               {reveal !== undefined ? (
-                <button type="button" className={labelClass + ' lc-event-jump'} onClick={() => { reveal(ev) }}>{label}</button>
+                <button
+                  type="button"
+                  className={`${labelClass} lc-event-jump`}
+                  tabIndex={scope.tabIndexFor(key)}
+                  data-tip={tip}
+                  title={tip}
+                  onClick={() => { reveal(ev) }}
+                >{label}</button>
               ) : (
-                <span className={labelClass}>{label}</span>
+                <span className={labelClass} data-tip={tip} title={tip}>{label}</span>
               )}
               {at !== null ? <span className="lc-event-at">{at}</span> : null}
               {ev.tokens ? (
-                <span className={'lc-event-tokens' + (ev.kind === 'inject' ? ' lc-up' : ' lc-down')}>
+                <span
+                  className={`lc-event-tokens${ev.kind === 'inject' ? ' lc-up' : ' lc-down'}`}
+                  title={ev.grossTokens !== undefined && ev.grossTokens !== ev.tokens
+                    ? t('ev.compactionGross', { gross: fmt(ev.grossTokens), net: fmt(ev.tokens) })
+                    : undefined}
+                >
                   {(ev.kind === 'inject' ? '+' : '−') + fmt(ev.tokens)}
                 </span>
               ) : null}
@@ -137,6 +239,7 @@ export function makeEventList(kit: ViewKit): (props: EventListProps) => ReactEle
             </div>
           )
         })}
+        {scope.bottomPad > 0 ? <div className="lc-row-pad" style={{ height: scope.bottomPad }} aria-hidden="true" /> : null}
       </div>
     )
   }

@@ -1,36 +1,49 @@
-/** The projection warm-up: a one-pass, on-demand backfill giving stored sessions their `contextActivity` +
- * `contextTimeline` rows. OPTIONAL BY CONTRACT: every face re-proved, each session isolated; absent services never
- * arm the pass, and an unconvertible log's detail drops to debug under one summary line. */
-
 import { asRecord } from './record'
 import { performance } from 'node:perf_hooks'
 import type { Context } from '@deepseek-ai/cordis'
-import { interruptedTurnClosers } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import type { BackfillCoverage, BackfillSessionIssue } from '../shared/types'
+import type { Config } from './config'
 import { type ColdReadGate, makeColdReadGate } from './coldRead'
-import { type ConnectionHostFace, registerPostRoute } from './connection'
+import { makeFoldJournal } from './foldJournal'
+import { createFoldPool, foldOverview, type FoldPool, type FoldedOverview } from './foldWorker'
+import { cachedFaceOf, type CachedSnapshotFace } from './faces'
+import { identityKey, type OverviewCache } from './overviewCache'
+import { headerFactsOf, materializedSessionOf, revisionOf } from './overviewCorpus'
+import { mountPostRoute, reply } from './postRoute'
 
 export const BACKFILL_ROUTE = '/api/dsh-context/backfill'
+
+export interface FoldedSessions {
+  version: number
+  ids: string[] | null
+  workerIds: string[] | null
+}
+
+export interface BackfillHandle {
+  (): void
+  request(): void
+  coverage(): BackfillCoverage
+  version(): number
+  foldedSince(marker: number): FoldedSessions
+}
 
 interface SessionQueryLike {
   listSessions(signal?: AbortSignal): Promise<unknown>
 }
 
 interface ProjectionCacheLike {
-  cachedSnapshot(meta: SessionHeader, keys?: readonly string[]): unknown
   coldSnapshot(header: SessionHeader, inheritedEventCount: unknown, events: readonly SessionEvent[]): unknown
 }
 
-/** The sliced fold's extra faces, all re-proved at runtime; any absence keeps the single-shot path (`prepare`/`write` are the same faces
- * session-query's observation handoff uses). */
-interface SlicedFoldFaces {
+interface SlicedFoldBase {
   restore(
     checkpoint: unknown, events: readonly SessionEvent[], baseSeq: number, header: SessionHeader, inheritedEventCount: unknown,
   ): unknown
-  hydrate(session: unknown, checkpoint: unknown, events: readonly SessionEvent[], baseSeq: number): unknown
-  prepare(id: string, options: { seed: readonly SessionEvent[]; meta: unknown; inheritedEventCount: unknown; eventState: string }): unknown
-  write(session: unknown): Promise<unknown>
+  viewCheckpoint(checkpoint: unknown): unknown
 }
+
+type SlicedFoldFaces = SlicedFoldBase
 
 interface ReadHandleLike {
   header: SessionHeader
@@ -41,26 +54,48 @@ interface ReadHandleLike {
 
 interface PersistenceLike {
   open(id: string, access: 'read', options?: { signal?: AbortSignal }): Promise<ReadHandleLike>
+  stat?(id: string): Promise<unknown>
 }
 
-/** The pacing floor for BOTH granularities: each cold read is a full log decode, and the pass must never exceed ~50% duty. */
 const MIN_REST_MS = 25
 
-/** ~25ms of synchronous fold per slice (measured ≤88ms with per-slice re-validation), so no event loop block. */
 const SLICE_EVENTS = 2_000
 
-/** The pass takes a full recovery pause after this much cumulative fold time, then resumes where it stopped. */
+const MIN_SLICE_EVENTS = 128
+
+const BLOCK_BUDGET_MS = 150
+
+const WORKER_FOLD_MIN_EVENTS = 30_000
+
 const ROUND_WORK_BUDGET_MS = 8_000
 const ROUND_PAUSE_MS = 2_000
 
-/** The pacing seam, injectable for tests (mirroring the cold-read gate's `reading`). */
+const RETRY_BASE_MS = 1_000
+
+const RETRY_MAX_MS = 15_000
+
+const RETRY_ATTEMPTS_MAX = 10
+
 export interface BackfillPacing {
   now: () => number
   sleep: (ms: number) => Promise<void>
   minRestMs: number
   workBudgetMs: number
   roundPauseMs: number
+  sliceBudgetMs?: number
 }
+
+export interface BackfillOptions {
+  ownCache?: OverviewCache
+  config?: Config
+  pool?: FoldPool
+  autoStart?: boolean
+  retryBaseMs?: number
+  onStart?: () => void
+  onChange?: () => void
+}
+
+export type { FoldPool }
 
 const DEFAULT_PACING: BackfillPacing = {
   now: () => performance.now(),
@@ -70,8 +105,13 @@ const DEFAULT_PACING: BackfillPacing = {
   roundPauseMs: ROUND_PAUSE_MS,
 }
 
-/** The dsh error-name prefix for an unconvertible log; classify by prefix and import no dsh symbol. */
 const UNSUPPORTED_FORMAT = 'SessionFormatUnsupported'
+
+const UNREADABLE_HOST_LOG = 'SessionPersistenceCorruption'
+
+const ISSUE_REASON_MAX = 180
+
+const ISSUE_DETAIL_MAX = 16
 
 function headerOf(record: unknown): SessionHeader | null {
   const header = asRecord(asRecord(record)?.header)
@@ -82,21 +122,53 @@ function headerOf(record: unknown): SessionHeader | null {
 
 const PROBE_KEYS = ['contextActivity', 'contextTimeline']
 
-function servesRows(cache: ProjectionCacheLike, header: SessionHeader): boolean {
+interface StatCapability {
+  reportsEventCount?: boolean
+}
+
+async function durableEventCount(
+  persistence: PersistenceLike,
+  id: string,
+  capability: StatCapability,
+): Promise<number | undefined> {
+  if (capability.reportsEventCount === false) return undefined
+  if (typeof persistence.stat !== 'function') return undefined
   try {
-    // Unseeded sessions carry no inherited prefix (cut 0) and a seeded header's real cut only arrives with the log read, so the probe
-    // misses; a version-stale row or a hostile face's throw reads as absent too.
-    const block = asRecord(cache.cachedSnapshot(header, PROBE_KEYS))
-    const values = asRecord(block?.values)
-    return values !== null
-      && values.contextActivity !== undefined
-      && values.contextTimeline !== undefined
+    const snapshot = asRecord(await persistence.stat(id))
+    const eventCount = snapshot?.eventCount
+    if (typeof eventCount === 'number' && Number.isSafeInteger(eventCount) && eventCount >= 0) {
+      capability.reportsEventCount = true
+      return eventCount
+    }
+    if (snapshot !== null && !('eventCount' in snapshot)) capability.reportsEventCount = false
+    return undefined
   } catch {
-    return false
+    return undefined
   }
 }
 
-/** Read one stored log through a read handle, mirroring dsh-session-query's `readColdSessionLog`. */
+async function servesRows(
+  persistence: PersistenceLike,
+  cache: CachedSnapshotFace,
+  header: SessionHeader,
+  capability: StatCapability,
+  presenceIsFresh: boolean,
+): Promise<boolean> {
+  let block: Record<string, unknown> | null
+  try {
+    block = asRecord(cache.cachedSnapshot(header, PROBE_KEYS))
+  } catch {
+    return false
+  }
+  const values = asRecord(block?.values)
+  if (values?.contextActivity === undefined || values.contextTimeline === undefined) return false
+  const asOfSeq = block?.asOfSeq
+  if (typeof asOfSeq !== 'number' || !Number.isSafeInteger(asOfSeq)) return false
+  const eventCount = await durableEventCount(persistence, header.id, capability)
+  if (eventCount === undefined) return presenceIsFresh
+  return asOfSeq + 1 === eventCount || asOfSeq === eventCount
+}
+
 async function readColdLog(
   persistence: PersistenceLike,
   id: string,
@@ -106,25 +178,18 @@ async function readColdLog(
   let events: readonly SessionEvent[]
   try {
     const raw: unknown = await handle.read(0, undefined, { signal })
-    // A hostile persistence result serves an empty log, never a throw.
     const result = asRecord(raw)?.events
     events = Array.isArray(result) ? result : []
   } catch (error: unknown) {
     try {
       await handle.close()
-    } catch { /* the read failure is the actionable cause */ }
+    } catch {}
     throw error
   }
   await handle.close()
-  return {
-    header: handle.header,
-    inheritedEventCount: handle.inheritedEventCount,
-    events: [...events, ...interruptedTurnClosers(events)],
-  }
+  return { header: handle.header, inheritedEventCount: handle.inheritedEventCount, events: [...events] }
 }
 
-/** Whether one session is live (it folds for itself — a cold write would race its own checkpoints); a throwing registry read
- * conservatively skips too: better an unfolded row than a write over a possibly-live session. */
 function isLive(sessions: Record<string, unknown> | null, id: string): boolean {
   if (sessions === null || typeof sessions.get !== 'function') return false
   try {
@@ -134,60 +199,63 @@ function isLive(sessions: Record<string, unknown> | null, id: string): boolean {
   }
 }
 
-/** The sliced fold's per-session outcome: rows landed, the session went live mid-fold (skip silently), or the pass was aborted (stop
- * quietly); `workMs` is the measured slice work, never billed twice. */
 interface SliceOutcome {
-  outcome: 'done' | 'live' | 'aborted'
+  outcome: 'done' | 'aborted'
   workMs: number
+  snapshot?: unknown
 }
 
-/** One cold fold in event-count slices: each slice seeds from the previous slice's in-memory rows and exactly ONE durable write-back
- * lands at the end, so a crash mid-fold leaves no partial rows. */
+export function nextSliceSize(size: number, costMs: number, budgetMs: number): number {
+  if (costMs <= 0) return Math.min(SLICE_EVENTS, size * 2)
+  if (costMs > budgetMs) return Math.max(MIN_SLICE_EVENTS, Math.floor(size * budgetMs / costMs))
+  if (costMs * 4 < budgetMs) return Math.min(SLICE_EVENTS, size * 2)
+  return size
+}
+
+function overviewSnapshotOf(folded: FoldedOverview, events: readonly SessionEvent[]): { asOfSeq: number; values: Record<string, unknown> } {
+  return {
+    asOfSeq: events.at(-1)?.seq ?? -1,
+    values: {
+      contextTimeline: folded.timeline,
+      contextActivity: folded.activity,
+      ...(folded.title === undefined ? {} : { title: folded.title }),
+      sessionListMetadata: {
+        blank: folded.blank,
+        ...(folded.lastPromptAt > 0 ? { lastPromptAt: folded.lastPromptAt } : {}),
+      },
+    },
+  }
+}
+
 async function coldSnapshotSliced(
-  ctx: Context,
   faces: SlicedFoldFaces,
-  sessions: Record<string, unknown> | null,
   log: { header: SessionHeader; inheritedEventCount: unknown; events: readonly SessionEvent[] },
   signal: AbortSignal,
   rest: (costMs: number) => Promise<void>,
   now: () => number,
+  budgetMs: number,
 ): Promise<SliceOutcome> {
   const { header, inheritedEventCount, events } = log
   let rows: unknown = {}
   let workMs = 0
-  for (let end = SLICE_EVENTS; ; end += SLICE_EVENTS) {
+  let end = 0
+  let size = SLICE_EVENTS
+  for (;;) {
+    end = Math.min(events.length, end + size)
     const last = end >= events.length
     const started = now()
     const restored = asRecord(faces.restore(rows, last ? events : events.slice(0, end), 0, header, inheritedEventCount))
     rows = restored?.checkpoint ?? {}
     const sliceCost = now() - started
     workMs += sliceCost
+    size = nextSliceSize(size, sliceCost, budgetMs)
     if (last) break
     await rest(sliceCost)
     if (signal.aborted) return { outcome: 'aborted', workMs }
   }
-  let prepared: unknown
-  try {
-    prepared = faces.prepare(header.id, {
-      seed: events,
-      meta: structuredClone(header),
-      inheritedEventCount,
-      eventState: 'shared-frozen',
-    })
-  } catch (error: unknown) {
-    // The store rejects an id with a live owner: the session attached mid-fold and now folds for itself.
-    if (isLive(sessions, header.id)) return { outcome: 'live', workMs }
-    throw error
-  }
-  // The rows end at the log's last seq, so `hydrate` installs the cells without refolding.
-  faces.hydrate(prepared, rows, events, 0)
-  try {
-    await faces.write(prepared)
-  } catch (error: unknown) {
-    // Fail-soft, mirroring the cache's own write-back posture: a lost write costs a refold next pass, never a wrong row.
-    ctx.logger.warn(`dsh-context: projection backfill write-back for "${header.id}" failed (cache stays stale): ${messageOf(error)}`)
-  }
-  return { outcome: 'done', workMs }
+  const values = faces.viewCheckpoint(rows) as Record<string, unknown>
+  const lastEvent = events.at(-1) as SessionEvent
+  return { outcome: 'done', workMs, snapshot: { asOfSeq: lastEvent.seq, values } }
 }
 
 function isUnsupportedFormat(error: unknown): boolean {
@@ -198,7 +266,19 @@ function isUnsupportedFormat(error: unknown): boolean {
   }
 }
 
-/** Printable form — a hostile error may throw on its own `toString`. */
+function isUnreadableHostLog(error: unknown): boolean {
+  try {
+    return String(asRecord(error)?.name).startsWith(UNREADABLE_HOST_LOG)
+  } catch {
+    return false
+  }
+}
+
+function reasonOf(error: unknown): string {
+  const reason = messageOf(error)
+  return reason.length > ISSUE_REASON_MAX ? `${reason.slice(0, ISSUE_REASON_MAX)}…` : reason
+}
+
 function messageOf(error: unknown): string {
   try {
     return String(error)
@@ -207,29 +287,90 @@ function messageOf(error: unknown): string {
   }
 }
 
-/** Arm the warm-up behind its trigger route: whichever of the route and the cold-path faces lands second launches the one pass. Returns
- * the deferred injects' disposer (abort on unload). */
 export function watchActivityBackfill(
   ctx: Context,
   coldReads: ColdReadGate = makeColdReadGate(),
   pacing: BackfillPacing = DEFAULT_PACING,
-): () => void {
+  options: BackfillOptions = {},
+): BackfillHandle {
   let requested = false
-  let started = false
+  let running = false
+  let disposed = false
   let launch: (() => void) | null = null
-  const tryLaunch = (): void => {
-    if (!requested || started || launch === null) return
-    started = true
+  let version = 0
+  let foldedVersion = 0
+  const journal = makeFoldJournal()
+  let lastSignature: string | null = null
+  let pool: FoldPool | null = null
+  let cancelStartup: (() => void) | null = null
+  let cancelDisposed: (() => void) | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let retryAttempt = 0
+  const workerFor = (): FoldPool => {
+    pool ??= options.pool ?? createFoldPool()
+    return pool
+  }
+  ctx.effect(() => () => {
+    pool?.dispose()
+    pool = null
+  }, 'dsh-context: fold worker pool')
+  const coverage: BackfillCoverage = {
+    complete: false,
+    remaining: 0,
+    failed: 0,
+    running: false,
+    total: 0,
+    covered: 0,
+    unsupported: 0,
+    unreadable: 0,
+  }
+  const startIfIdle = (): void => {
+    if (disposed || running || !requested || launch === null) return
+    requested = false
+    running = true
+    coverage.running = true
     launch()
   }
-
-  const routeFiber = ctx.inject(['connection'], (c) => {
-    const handler = () => {
-      requested = true
-      tryLaunch()
-      return Response.json({ ok: true }, { headers: { 'cache-control': 'no-store' } })
-    }
-    registerPostRoute(c, c.get('connection') as ConnectionHostFace | undefined, BACKFILL_ROUTE, handler, 'dsh-context: backfill route')
+  const clearRetry = (): void => {
+    if (retryTimer !== null) clearTimeout(retryTimer)
+    retryTimer = null
+  }
+  const requestPass = (): void => {
+    clearRetry()
+    try { options.onStart?.() } catch {}
+    requested = true
+    startIfIdle()
+  }
+  const requestFreshPass = (): void => {
+    retryAttempt = 0
+    requestPass()
+  }
+  const queueRetry = (): void => {
+    if (options.autoStart !== true || disposed || retryTimer !== null || retryAttempt >= RETRY_ATTEMPTS_MAX) return
+    const base = options.retryBaseMs ?? RETRY_BASE_MS
+    const delay = Math.min(RETRY_MAX_MS, base * 2 ** Math.min(retryAttempt, 10))
+    retryAttempt++
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      requestPass()
+    }, delay)
+    ;(retryTimer as { unref?: () => void }).unref?.()
+  }
+  const noteFolded = (id: string, viaWorker = false): void => {
+    retryAttempt = 0
+    foldedVersion++
+    journal.note(id, viaWorker)
+    try { options.onChange?.() } catch {}
+  }
+  const routeFiber = mountPostRoute({
+    ctx,
+    deps: ['connection'],
+    path: BACKFILL_ROUTE,
+    label: 'dsh-context: backfill route',
+    handler: () => () => {
+      requestFreshPass()
+      return reply({ ok: true, coverage: { ...coverage } })
+    },
   })
 
   const runnerFiber = ctx.inject(['sessionQuery', 'sessionProjectionCache', 'sessionPersistence', 'sessions'], (raw) => {
@@ -243,38 +384,61 @@ export function watchActivityBackfill(
     const cache = asRecord(injected.sessionProjectionCache)
     const persistence = asRecord(injected.sessionPersistence)
     if (query === null || typeof query.listSessions !== 'function') return
-    if (cache === null
-      || typeof cache.cachedSnapshot !== 'function'
-      || typeof cache.coldSnapshot !== 'function') return
+    const registry = asRecord((ctx as unknown as Record<string, unknown>).sessionProjections)
+    const cacheFace = cachedFaceOf(cache, registry)
+    if (cacheFace === undefined) return
+    const coldSnapshot = cache !== null && typeof (cache as unknown as ProjectionCacheLike).coldSnapshot === 'function'
+      ? (cache as unknown as ProjectionCacheLike).coldSnapshot.bind(cache)
+      : undefined
+    if (coldSnapshot === undefined && options.config === undefined) return
     if (persistence === null || typeof persistence.open !== 'function') return
     const sessions = asRecord(injected.sessions)
-
-    // The sliced fold's faces: the registry the plugin already injects, plus the sessions and cache write verbs. Any
-    // absence keeps every session on the single-shot path; bind at extraction, since an unbound hand-off loses `this`.
-    const registry = asRecord((ctx as unknown as Record<string, unknown>).sessionProjections)
-    const sliceFaces: SlicedFoldFaces | null = registry !== null
-      && typeof registry.restore === 'function'
-      && typeof registry.hydrate === 'function'
-      && sessions !== null
-      && typeof sessions.prepare === 'function'
-      && typeof cache.write === 'function'
-      ? {
-        restore: (registry.restore as SlicedFoldFaces['restore']).bind(registry),
-        hydrate: (registry.hydrate as SlicedFoldFaces['hydrate']).bind(registry),
-        prepare: (sessions.prepare as SlicedFoldFaces['prepare']).bind(sessions),
-        write: (cache.write as SlicedFoldFaces['write']).bind(cache),
+    const signatureOf = (records: readonly unknown[]): string => {
+      const parts: string[] = []
+      for (const record of records) {
+        const header = headerOf(record)
+        if (header === null) continue
+        const live = isLive(sessions, header.id) ? 'L' : 'C'
+        parts.push(`${header.id}\u0000${String(header.createdAt)}\u0000${header.cwd ?? ''}\u0000${live}`)
       }
-      : null
+      parts.sort()
+      return revisionOf(parts)
+    }
+
+    const viewCheckpoint = registry !== null && typeof registry.viewCheckpoint === 'function'
+      ? (registry.viewCheckpoint as (checkpoint: unknown) => unknown).bind(registry)
+      : undefined
+    let sliceFaces: SlicedFoldFaces | null = null
+    if (registry !== null && typeof registry.restore === 'function' && viewCheckpoint !== undefined) {
+      sliceFaces = {
+        restore: (registry.restore as SlicedFoldFaces['restore']).bind(registry),
+        viewCheckpoint,
+      }
+    }
 
     const abort = new AbortController()
+    const cancelled = (): boolean => abort.signal.aborted
     const run = async (): Promise<void> => {
-      const listed = await (query as unknown as SessionQueryLike).listSessions(abort.signal)
-      if (!Array.isArray(listed)) return
+      const pass: BackfillCoverage = {
+        complete: false,
+        remaining: 0,
+        failed: 0,
+        running: false,
+        total: 0,
+        covered: 0,
+        unsupported: 0,
+        unreadable: 0,
+      }
+      const unreadableSessions: BackfillSessionIssue[] = []
+      const failedSessions: BackfillSessionIssue[] = []
+      const noteIssue = (list: BackfillSessionIssue[], id: string, error: unknown): void => {
+        if (list.length < ISSUE_DETAIL_MAX) list.push({ id, reason: reasonOf(error) })
+      }
+      let listed = false
       let folded = 0
-      let refused = 0
       let paused = false
-      // One rest serves both granularities: proportional to the work just done, with a full recovery break every
-      // workBudgetMs of cumulative fold time. The sleep wakes early on abort so dispose never waits out a pause.
+      let sourceChanged = false
+      let cacheLimited = false
       let roundWork = 0
       const sleep = async (ms: number): Promise<void> => {
         if (abort.signal.aborted) return
@@ -301,67 +465,282 @@ export function watchActivityBackfill(
         }
         await sleep(Math.max(pacing.minRestMs, costMs))
       }
-      for (const record of listed) {
-        if (abort.signal.aborted) return
-        const header = headerOf(record)
-        if (header === null || typeof header.cwd !== 'string') continue
-        if (isLive(sessions, header.id)) continue
-        if (servesRows(cache as unknown as ProjectionCacheLike, header)) continue
-        const started = pacing.now()
-        let slicedWorkMs = 0
-        try {
-          const admitted = await coldReads.admit(async () => {
-            const log = await readColdLog(persistence as unknown as PersistenceLike, header.id, abort.signal)
-            // The handle's header is authoritative (fixed at open); the listed one was its probe.
-            if (sliceFaces !== null && log.events.length > SLICE_EVENTS) {
-              const sliced = await coldSnapshotSliced(ctx, sliceFaces, sessions, log, abort.signal, rest, pacing.now)
-              slicedWorkMs = sliced.workMs
-              return sliced.outcome
-            }
-            ;(cache as unknown as ProjectionCacheLike).coldSnapshot(log.header, log.inheritedEventCount, log.events)
-            return 'done' as const
-          })
-          if (admitted === undefined) {
-            // Heap pressure will not fall within a pacing tick, so re-probing per session only delays the host.
-            paused = true
-            break
+      const remainingOf = (): number => Math.max(0, pass.total - pass.covered - pass.failed - pass.unsupported - pass.unreadable)
+      const publishCoverage = (complete: boolean): boolean => {
+        const remaining = remainingOf()
+        const changed = complete !== coverage.complete
+          || remaining !== coverage.remaining
+          || pass.failed !== coverage.failed
+          || pass.total !== coverage.total
+          || pass.covered !== coverage.covered
+          || pass.unsupported !== coverage.unsupported
+          || pass.unreadable !== coverage.unreadable
+        coverage.complete = complete
+        coverage.remaining = remaining
+        coverage.failed = pass.failed
+        coverage.total = pass.total
+        coverage.covered = pass.covered
+        coverage.unsupported = pass.unsupported
+        coverage.unreadable = pass.unreadable
+        if (unreadableSessions.length > 0) coverage.unreadableSessions = [...unreadableSessions]
+        else delete coverage.unreadableSessions
+        if (failedSessions.length > 0) coverage.failedSessions = [...failedSessions]
+        else delete coverage.failedSessions
+        return changed
+      }
+      const statCapability: StatCapability = {}
+      try {
+        const listedRecords = await (query as unknown as SessionQueryLike).listSessions(abort.signal)
+        if (!Array.isArray(listedRecords)) return
+        listed = true
+        for (const record of listedRecords) {
+          const header = headerOf(record)
+          if (header !== null && typeof header.cwd === 'string') pass.total++
+        }
+        if (!coverage.complete) publishCoverage(false)
+        const ownCache = options.ownCache
+        const workerConfig = options.config
+        const statCapable = typeof (persistence as unknown as PersistenceLike).stat === 'function'
+        const foldResources = (): { pool: FoldPool; cache: OverviewCache; config: Config } | null =>
+          ownCache !== undefined && workerConfig !== undefined && statCapable
+            ? { pool: workerFor(), cache: ownCache, config: workerConfig }
+            : null
+        const warmIds = new Set<string>()
+        const rebuildIds = new Set<string>()
+        let signature = signatureOf(listedRecords)
+        if (ownCache !== undefined && pass.total > 0) {
+          const candidates = new Set<string>()
+          for (const record of listedRecords) {
+            const header = headerOf(record)
+            if (header !== null && typeof header.cwd === 'string' && !isLive(sessions, header.id)) candidates.add(header.id)
           }
-          if (admitted === 'aborted') return
-          if (admitted === 'done') folded++
-        } catch (error: unknown) {
-          if (isUnsupportedFormat(error)) {
-            // Permanent and source-side: the per-session detail drops to debug; the summary below is the pass's only above-debug word.
-            refused++
-            ctx.logger.debug(`dsh-context: projection backfill skipped "${header.id}" (${messageOf(error)})`)
+          const ownWarm = await ownCache.probe(candidates)
+          for (const id of ownWarm.warm) warmIds.add(id)
+          for (const id of ownWarm.rebuild) rebuildIds.add(id)
+          const sources = [...candidates].map(id => `${id}\u0000${identityKey(ownWarm.identities.get(id))}`)
+          sources.sort()
+          signature = revisionOf([signature, ...sources])
+        }
+        if (coverage.complete && coverage.unreadable === 0 && rebuildIds.size === 0 && signature === lastSignature) {
+          pass.covered = pass.total
+          lastSignature = signature
+          return
+        }
+        lastSignature = signature
+        for (const record of listedRecords) {
+          if (abort.signal.aborted) return
+          publishCoverage(false)
+          const header = headerOf(record)
+          if (header === null || typeof header.cwd !== 'string') continue
+          if (isLive(sessions, header.id)) {
+            pass.covered++
+            continue
+          }
+          if (warmIds.has(header.id)) {
+            pass.covered++
+            continue
+          }
+          const warm = rebuildIds.has(header.id) ? false : await servesRows(
+            persistence as unknown as PersistenceLike,
+            cacheFace,
+            header,
+            statCapability,
+            ownCache === undefined,
+          )
+          if (warm) {
+            pass.covered++
+            continue
+          }
+          const started = pacing.now()
+          let slicedWorkMs = 0
+          let workerWallMs = 0
+          let viaWorker = false
+          try {
+            const admitted = await coldReads.admit(async () => {
+              const resources = foldResources()
+              const host = { stat: (persistence as unknown as PersistenceLike).stat?.bind(persistence) }
+              const captured = resources === null ? null : await resources.cache.capture([header.id], host)
+              const identity = captured?.get(header.id) ?? null
+              const log = await readColdLog(persistence as unknown as PersistenceLike, header.id, abort.signal)
+              const sourceIsCurrent = async (): Promise<boolean> => {
+                if (resources === null) return true
+                const validated = await resources.cache.capture([header.id], host)
+                return identityKey(identity) === identityKey(validated.get(header.id) ?? null)
+                  && !isLive(sessions, header.id)
+              }
+              const persist = async (
+                snapshot: unknown,
+              ): Promise<'done' | 'stale' | 'unaccepted'> => {
+                if (resources === null) {
+                  return 'done'
+                }
+                if (!await sourceIsCurrent()) return 'stale'
+                const facts = headerFactsOf(log.header as unknown as Record<string, unknown>)
+                if (facts !== null) {
+                  const session = materializedSessionOf(facts.id, facts, `C${identityKey(identity)}`, snapshot as { values?: unknown; asOfSeq?: unknown })
+                  if (session.materialization !== undefined
+                    && !await resources.cache.save([{ session, identity }])) return 'unaccepted'
+                }
+                return 'done'
+              }
+              if (log.events.length > WORKER_FOLD_MIN_EVENTS && !cancelled() && resources !== null) {
+                const facts = headerFactsOf(header as unknown as Record<string, unknown>)
+                /* v8 ignore next 1 */
+                if (facts !== null) {
+                  try {
+                    const folded1 = await resources.pool.fold(resources.config, log.events)
+                    if (cancelled()) return 'aborted' as const
+                    const persisted = await persist(overviewSnapshotOf(folded1, log.events))
+                    if (persisted === 'done') {
+                      workerWallMs = pacing.now() - started
+                      viaWorker = true
+                      return persisted
+                    }
+                    if (persisted === 'stale') return persisted
+                  } catch (error) {
+                    if (cancelled()) return 'aborted' as const
+                    ctx.logger.warn(`dsh-context: worker fold for "${header.id}" failed; folding on the host thread instead (${messageOf(error)})`)
+                  }
+                }
+              }
+              if (sliceFaces !== null && log.events.length > SLICE_EVENTS) {
+                const budgetMs = pacing.sliceBudgetMs ?? BLOCK_BUDGET_MS
+                const sliced = await coldSnapshotSliced(sliceFaces, log, abort.signal, rest, pacing.now, budgetMs)
+                slicedWorkMs = sliced.workMs
+                return sliced.outcome === 'done' ? await persist(sliced.snapshot) : sliced.outcome
+              }
+              if (!await sourceIsCurrent()) return 'stale' as const
+              if (coldSnapshot !== undefined) {
+                return await persist(coldSnapshot(log.header, log.inheritedEventCount, log.events))
+              }
+              return await persist(overviewSnapshotOf(foldOverview(options.config as Config, log.events), log.events))
+            }, { priority: 'background' })
+            if (admitted === undefined) {
+              paused = true
+              break
+            }
+            if (admitted === 'aborted') return
+            if (admitted === 'stale') {
+              paused = true
+              sourceChanged = true
+              break
+            }
+            if (admitted === 'unaccepted') {
+              paused = true
+              cacheLimited = true
+              break
+            }
+            folded++
+            noteFolded(header.id, viaWorker)
+            if (workerWallMs > 0) slicedWorkMs = workerWallMs
+            pass.covered++
+          } catch (error: unknown) {
+            if (isUnsupportedFormat(error)) {
+              pass.unsupported++
+              ctx.logger.debug(`dsh-context: projection backfill skipped "${header.id}" (${messageOf(error)})`)
+            } else if (isUnreadableHostLog(error)) {
+              pass.unreadable++
+              const reason = reasonOf(error)
+              noteIssue(unreadableSessions, header.id, error)
+              ctx.logger.warn(`dsh-context: projection backfill cannot read "${header.id}" (host refused the log: ${reason})`)
+            } else {
+              pass.failed++
+              noteIssue(failedSessions, header.id, error)
+              ctx.logger.warn(`dsh-context: projection backfill skipped "${header.id}" (${messageOf(error)})`)
+            }
+          }
+          await rest(Math.max(0, pacing.now() - started - slicedWorkMs))
+        }
+      } finally {
+        if (listed && !disposed) {
+          const complete = !paused && remainingOf() === 0 && pass.failed === 0
+          const changed = publishCoverage(complete)
+          if (folded > 0 || changed) version++
+          if (complete) {
+            retryAttempt = 0
+            clearRetry()
           } else {
-            ctx.logger.warn(`dsh-context: projection backfill skipped "${header.id}" (${messageOf(error)})`)
+            queueRetry()
+          }
+          if (changed) {
+            try { options.onChange?.() } catch {}
           }
         }
-        // Slice work already rested (and was billed) mid-fold; the session-level rest covers the remainder only — decode, write-back, or
-        // the whole single-shot fold.
-        await rest(Math.max(0, pacing.now() - started - slicedWorkMs))
       }
       if (folded > 0) ctx.logger.info(`dsh-context: projection rows backfilled for ${folded} session(s)`)
-      if (paused) {
-        ctx.logger.info('dsh-context: projection backfill stopped early under heap pressure (remaining sessions refold on their next live activity)')
+      if (cacheLimited) {
+        ctx.logger.info('dsh-context: projection backfill paused because the overview cache could not accept a record; another pass is required')
+      } else if (paused && !sourceChanged) {
+        ctx.logger.info(`dsh-context: projection backfill stopped early under heap pressure (${options.autoStart === true ? 'remaining sessions retry in the background' : 'remaining sessions refold on their next live activity'})`)
       }
-      if (refused > 0) {
-        ctx.logger.info(`dsh-context: projection backfill skipped ${refused} session(s) (legacy log format is not migratable; sources left unchanged)`)
+      if (sourceChanged) {
+        ctx.logger.info('dsh-context: projection backfill stopped after a durable source changed during a fold')
+      }
+      if (pass.unsupported > 0) {
+        ctx.logger.info(`dsh-context: projection backfill skipped ${pass.unsupported} session(s) (legacy log format is not migratable; sources left unchanged)`)
+      }
+      if (pass.unreadable > 0) {
+        ctx.logger.info(`dsh-context: projection backfill left ${pass.unreadable} session(s) unreadable by the host; the next pass retries them`)
       }
     }
     launch = () => {
       void run().catch((error: unknown) => {
         if (!abort.signal.aborted) ctx.logger.warn(`dsh-context: projection backfill stopped early (${messageOf(error)})`)
+        queueRetry()
+      }).finally(() => {
+        running = false
+        coverage.running = false
+        startIfIdle()
       })
     }
-    tryLaunch()
-    return () => { abort.abort() }
+    startIfIdle()
+    return () => {
+      disposed = true
+      abort.abort()
+    }
   })
 
-  return () => {
+  if (options.autoStart === true) ctx.effect(() => {
+    cancelDisposed = ctx.on('session/disposed', requestFreshPass)
+    const ready = asRecord(ctx.get('appReady'))
+    if (ready !== null && typeof ready.onReady === 'function') {
+      try {
+        const disposer = (ready.onReady as (listener: () => void) => unknown)(requestFreshPass)
+        if (typeof disposer === 'function') cancelStartup = disposer as () => void
+      } catch {
+        requestFreshPass()
+      }
+    } else {
+      requestFreshPass()
+    }
+    return () => {
+      cancelDisposed?.()
+      cancelDisposed = null
+      cancelStartup?.()
+      cancelStartup = null
+    }
+  }, 'dsh-context: startup backfill')
+
+  function disposeAll(): void {
+    disposed = true
+    clearRetry()
+    cancelDisposed?.()
+    cancelDisposed = null
+    cancelStartup?.()
+    cancelStartup = null
     for (const fiber of [routeFiber, runnerFiber]) {
-      const handle = fiber as { dispose?: () => unknown } | undefined
-      void handle?.dispose?.()
+      const target = fiber as { dispose?: () => unknown } | undefined
+      void target?.dispose?.()
     }
   }
+  return Object.assign(disposeAll, {
+    request: requestFreshPass,
+    coverage: (): BackfillCoverage => ({ ...coverage }),
+    version: (): number => version,
+    foldedSince: (marker: number): FoldedSessions => {
+      if (marker === foldedVersion) return { version: foldedVersion, ids: [], workerIds: [] }
+      const drained = journal.drain()
+      return { version: foldedVersion, ids: drained.ids, workerIds: drained.workerIds }
+    },
+  })
 }

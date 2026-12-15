@@ -90,7 +90,7 @@ const NODE_ENV = process.env.NODE_ENV ?? 'production'
 const WATCH = process.env.DSH_CTX_WATCH === '1'
 
 // Rolldown wraps each rebuild's artifacts in napi objects that a pressure-free V8 never finalizes, so a watcher's resident set
-// climbs with every rebuild; watch.sh exposes gc and every successful build collects.
+// climbs with every rebuild; the watch script exposes gc and every successful build collects.
 const collectGarbage = (): void => {
   const maybeGc = globalThis as typeof globalThis & { gc?: () => void }
   maybeGc.gc?.()
@@ -223,18 +223,18 @@ export default defineConfig([
     target: 'es2024',
     fixedExtension: false,
     minify: !WATCH,
-    // Local diagnosis only: the npm package never ships a .map (the `files` allowlist), so this stays a repo artifact.
-    sourcemap: !WATCH,
+    sourcemap: false,
     // The host half's Config/projection types are the integration contract other plugins compile against.
     dts: !WATCH,
     clean: true,
-    // The banner stays off index.d.ts so the published types remain a pure declaration file.
-    banner: () => ({ js: artifactBanner() }),
+    banner: () => ({ js: artifactBanner(), dts: artifactBanner() }),
     onSuccess: collectGarbage,
     outputOptions: { comments: OUTPUT_COMMENTS },
     deps: {
       neverBundle: isProductionDependency,
       alwaysBundle: (specifier: string) => !isBuiltin(specifier) && !isProductionDependency(specifier),
+      // The single inlined dev dependency stays an allowlist entry, so any further inline fails the build instead of silently growing the artifact.
+      onlyBundle: ['@deepseek-ai/dsh-util-workspace-path'],
     },
   },
   {
@@ -243,11 +243,13 @@ export default defineConfig([
     outDir: 'lib',
     format: 'cjs',
     platform: 'browser',
+    // The cjs format resolves imports against node's conditions; the input override restores the browser entry points this classic script expects.
+    inputOptions: { platform: 'browser' },
     // A classic script the shell loads into its module table, never a Node module: without this, tsdown falls back to engines.node and trips its legacy-CJS warning.
     target: 'es2024',
     // A .d.cts would wrap the banner/footer and break parsing; profiling consumes the bundle's own sourcemap instead.
     dts: false,
-    sourcemap: !WATCH,
+    sourcemap: false,
     clean: false,
     minify: !WATCH,
     deps: {
@@ -255,7 +257,7 @@ export default defineConfig([
       neverBundle: isRequested,
       alwaysBundle: (specifier: string) => !isRequested(specifier),
       // Keeps "everything else inlines" auditable: a dependency that starts being bundled fails the build instead of silently growing the artifact.
-      onlyBundle: ['@opencode-ai/models', '@deepseek-ai/dsh-util-workspace-path', 'simple-icons'],
+      onlyBundle: ['@deepseek-ai/dsh-util-workspace-path', 'simple-icons', 'diff'],
     },
     // Inlined node-idiom deps read process.env.NODE_ENV or probe import.meta.env(.MODE); without these substitutions the factory throws ReferenceError at boot.
     define: {
